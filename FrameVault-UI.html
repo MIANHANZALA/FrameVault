@@ -1,0 +1,3508 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>FrameVault — Capture Everything. Keep Every Moment.</title>
+<style>
+  :root {
+    --bg-app: #0D0F12;
+    --bg-chrome: #121519;
+    --bg-panel: #161A20;
+    --bg-panel-hover: #1B2027;
+    --bg-input: #1C2128;
+    --bg-elevated: #20262F;
+    --border: #262C36;
+    --border-subtle: #1E242D;
+    --border-strong: #343C4A;
+
+    --text-primary: #E8ECEF;
+    --text-secondary: #9AA5B1;
+    --text-muted: #6C7785;
+
+    --accent: #76B900;
+    --accent-hover: #84CC0A;
+    --accent-pressed: #659E00;
+    --accent-soft: rgba(118, 185, 0, 0.12);
+    --accent-border: rgba(118, 185, 0, 0.35);
+
+    --rec: #E5484D;
+    --rec-hover: #EF5B60;
+    --rec-soft: rgba(229, 72, 77, 0.14);
+    --rec-border: rgba(229, 72, 77, 0.40);
+
+    --amber: #D99B26;
+    --amber-soft: rgba(217, 155, 38, 0.14);
+
+    --font-sans: 'Segoe UI Variable', 'Segoe UI', system-ui, -apple-system, sans-serif;
+    --font-mono: 'Cascadia Mono', 'Consolas', 'Courier New', monospace;
+
+    --radius-sm: 4px;
+    --radius-md: 6px;
+    --radius-lg: 8px;
+
+    --titlebar-h: 36px;
+    --statusbar-h: 28px;
+    --rail-w: 204px;
+  }
+
+  *, *::before, *::after {
+    box-sizing: border-box;
+  }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    background: var(--bg-app);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    font-size: 13px;
+    line-height: 1.4;
+    -webkit-font-smoothing: antialiased;
+    overflow: hidden;
+    user-select: none;
+  }
+
+  button, input, select {
+    font-family: inherit;
+    font-size: inherit;
+    color: inherit;
+  }
+
+  button:focus-visible,
+  input:focus-visible,
+  select:focus-visible {
+    outline: 1px solid var(--accent);
+    outline-offset: 1px;
+  }
+
+  .mono {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* App Shell */
+  .app-shell {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    width: 100vw;
+    background: var(--bg-app);
+  }
+
+  .app-shell.compact-mode {
+    max-width: 960px;
+    max-height: 680px;
+    margin: auto;
+    border: 1px solid var(--border);
+    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.55);
+  }
+
+  body.compact-backdrop {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: #08090B;
+  }
+
+  /* Titlebar */
+  .titlebar {
+    height: var(--titlebar-h);
+    min-height: var(--titlebar-h);
+    background: var(--bg-chrome);
+    border-bottom: 1px solid var(--border-subtle);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 0 0 12px;
+  }
+
+  .titlebar-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .brand-mini {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-weight: 600;
+    font-size: 12.5px;
+    letter-spacing: 0.01em;
+    white-space: nowrap;
+  }
+
+  .hw-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 8px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    color: var(--text-secondary);
+    font-size: 11px;
+    white-space: nowrap;
+  }
+
+  .hw-pill .dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+  }
+
+  .titlebar-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 8px;
+    border-radius: var(--radius-sm);
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    white-space: nowrap;
+  }
+
+  .titlebar-status.recording {
+    color: #FFB4B7;
+    background: var(--rec-soft);
+    border-color: var(--rec-border);
+  }
+
+  .titlebar-status .status-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--text-muted);
+  }
+
+  .titlebar-status.ready .status-dot {
+    background: var(--accent);
+  }
+
+  .titlebar-status.recording .status-dot {
+    background: var(--rec);
+    animation: recPulse 1.6s ease-in-out infinite;
+  }
+
+  .titlebar-controls {
+    display: flex;
+    align-items: center;
+    height: 100%;
+  }
+
+  .win-btn {
+    width: 42px;
+    height: 100%;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background 120ms ease, color 120ms ease;
+  }
+
+  .win-btn:hover {
+    background: rgba(255, 255, 255, 0.06);
+    color: var(--text-primary);
+  }
+
+  .win-btn.close:hover {
+    background: #C42B1C;
+    color: #FFFFFF;
+  }
+
+  /* Workspace */
+  .workspace {
+    display: flex;
+    flex: 1;
+    min-height: 0;
+  }
+
+  /* Navigation Rail */
+  .nav-rail {
+    width: var(--rail-w);
+    min-width: var(--rail-w);
+    background: var(--bg-chrome);
+    border-right: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    padding: 10px 8px;
+  }
+
+  .nav-group {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .nav-section-label {
+    font-size: 10.5px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-muted);
+    padding: 8px 10px 4px;
+  }
+
+  .nav-item {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    padding: 7px 10px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 12.5px;
+    font-weight: 500;
+    text-align: left;
+    cursor: pointer;
+    transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+    position: relative;
+  }
+
+  .nav-item:hover {
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--text-primary);
+  }
+
+  .nav-item.active {
+    background: var(--accent-soft);
+    color: var(--text-primary);
+    border-color: var(--accent-border);
+  }
+
+  .nav-item.active::before {
+    content: "";
+    position: absolute;
+    left: -1px;
+    top: 6px;
+    bottom: 6px;
+    width: 2px;
+    border-radius: 2px;
+    background: var(--accent);
+  }
+
+  .nav-item svg {
+    width: 15px;
+    height: 15px;
+    flex-shrink: 0;
+    opacity: 0.85;
+  }
+
+  .nav-item.active svg {
+    color: var(--accent);
+    opacity: 1;
+  }
+
+  .nav-badge {
+    margin-left: auto;
+    font-size: 10px;
+    padding: 1px 5px;
+    border-radius: 3px;
+    background: var(--bg-input);
+    color: var(--text-muted);
+    font-family: var(--font-mono);
+  }
+
+  .nav-badge.on {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .rail-footer {
+    border-top: 1px solid var(--border-subtle);
+    padding: 10px 8px 2px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .rail-meta-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .rail-meta-value {
+    color: var(--text-secondary);
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+  }
+
+  /* Main Content Viewport */
+  .main-viewport {
+    flex: 1;
+    min-width: 0;
+    overflow-y: auto;
+    padding: 20px 24px 28px;
+  }
+
+  .main-viewport::-webkit-scrollbar {
+    width: 8px;
+  }
+
+  .main-viewport::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  .main-viewport::-webkit-scrollbar-thumb {
+    background: #252B35;
+    border-radius: 4px;
+  }
+
+  .main-viewport::-webkit-scrollbar-thumb:hover {
+    background: #333B48;
+  }
+
+  .view {
+    display: none;
+    max-width: 1060px;
+    margin: 0 auto;
+    flex-direction: column;
+    gap: 16px;
+  }
+
+  .view.active {
+    display: flex;
+    animation: viewFadeIn 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  @keyframes viewFadeIn {
+    from {
+      opacity: 0;
+      transform: translateY(5px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+
+  @keyframes recPulse {
+    0%, 100% {
+      opacity: 1;
+      box-shadow: 0 0 0 0 rgba(229, 72, 77, 0.55);
+    }
+    50% {
+      opacity: 0.65;
+      box-shadow: 0 0 0 4px rgba(229, 72, 77, 0);
+    }
+  }
+
+  /* View Headers */
+  .view-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding-bottom: 14px;
+    border-bottom: 1px solid var(--border-subtle);
+    flex-wrap: wrap;
+  }
+
+  .view-title-block {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+  }
+
+  .brand-logo-lg {
+    width: 34px;
+    height: 34px;
+    flex-shrink: 0;
+  }
+
+  .view-title {
+    margin: 0;
+    font-size: 17px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    color: var(--text-primary);
+  }
+
+  .view-subtitle {
+    margin: 1px 0 0;
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .status-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 11px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--bg-panel);
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-secondary);
+  }
+
+  .status-badge .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--accent);
+  }
+
+  .status-badge.recording {
+    border-color: var(--rec-border);
+    background: var(--rec-soft);
+    color: #FFC4C6;
+  }
+
+  .status-badge.recording .dot {
+    background: var(--rec);
+    animation: recPulse 1.6s ease-in-out infinite;
+  }
+
+  /* Primary Dashboard Action Bar */
+  .action-bar {
+    display: grid;
+    grid-template-columns: 1.6fr 1fr 1fr;
+    gap: 10px;
+  }
+
+  .action-btn {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 14px 16px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border);
+    background: var(--bg-panel);
+    color: var(--text-primary);
+    cursor: pointer;
+    text-align: left;
+    transition: background 120ms ease, border-color 120ms ease, transform 80ms ease;
+    min-height: 68px;
+  }
+
+  .action-btn:hover:not(:disabled) {
+    background: var(--bg-panel-hover);
+    border-color: var(--border-strong);
+  }
+
+  .action-btn:active:not(:disabled) {
+    transform: translateY(1px);
+  }
+
+  .action-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .action-btn.primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #0B1200;
+  }
+
+  .action-btn.primary:hover {
+    background: var(--accent-hover);
+    border-color: var(--accent-hover);
+  }
+
+  .action-btn.primary:active {
+    background: var(--accent-pressed);
+  }
+
+  .action-btn.primary.recording {
+    background: var(--rec);
+    border-color: var(--rec);
+    color: #FFFFFF;
+  }
+
+  .action-btn.primary.recording:hover {
+    background: var(--rec-hover);
+    border-color: var(--rec-hover);
+  }
+
+  .action-icon {
+    width: 34px;
+    height: 34px;
+    border-radius: var(--radius-sm);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    background: rgba(255, 255, 255, 0.06);
+  }
+
+  .action-btn.primary .action-icon {
+    background: rgba(0, 0, 0, 0.16);
+  }
+
+  .action-btn.primary.recording .action-icon {
+    background: rgba(0, 0, 0, 0.22);
+  }
+
+  .action-text {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .action-title {
+    font-size: 13.5px;
+    font-weight: 600;
+    line-height: 1.25;
+  }
+
+  .action-btn.primary .action-title {
+    font-size: 14.5px;
+  }
+
+  .action-meta {
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .action-btn.primary .action-meta {
+    color: rgba(11, 18, 0, 0.78);
+  }
+
+  .action-btn.primary.recording .action-meta {
+    color: rgba(255, 255, 255, 0.85);
+  }
+
+  .kbd {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 6px;
+    border-radius: 3px;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    line-height: 1.2;
+    background: var(--bg-input);
+    border: 1px solid var(--border);
+    color: var(--text-secondary);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .action-btn.primary .kbd {
+    background: rgba(0, 0, 0, 0.14);
+    border-color: rgba(0, 0, 0, 0.22);
+    color: #0B1200;
+  }
+
+  .action-btn.primary.recording .kbd {
+    background: rgba(0, 0, 0, 0.22);
+    border-color: rgba(255, 255, 255, 0.24);
+    color: #FFFFFF;
+  }
+
+  /* Overview Grid */
+  .overview-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  .stat-tile {
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 12px 13px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .stat-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .stat-label {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-muted);
+  }
+
+  .stat-value {
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--text-primary);
+    line-height: 1.25;
+  }
+
+  .stat-sub {
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .link-btn {
+    background: none;
+    border: none;
+    padding: 0;
+    color: var(--accent);
+    font-size: 11.5px;
+    cursor: pointer;
+    text-decoration: none;
+  }
+
+  .link-btn:hover {
+    text-decoration: underline;
+  }
+
+  .audio-quick-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .audio-quick-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 12px;
+  }
+
+  .audio-quick-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: var(--bg-input);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 3px 8px;
+    color: var(--text-primary);
+    font-size: 11.5px;
+    cursor: pointer;
+    transition: border-color 140ms ease, background 140ms ease, color 140ms ease, transform 90ms ease;
+  }
+
+  .audio-quick-btn:active {
+    transform: scale(0.96);
+  }
+
+  .audio-quick-btn:hover {
+    border-color: var(--border-strong);
+  }
+
+  .audio-quick-btn.muted {
+    color: var(--text-muted);
+    background: var(--bg-app);
+  }
+
+  .audio-quick-btn .dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+  }
+
+  .audio-quick-btn.muted .dot {
+    background: var(--text-muted);
+  }
+
+  /* Panels & Settings Sections */
+  .panel {
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    overflow: hidden;
+  }
+
+  .panel-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 11px 15px;
+    border-bottom: 1px solid var(--border-subtle);
+    flex-wrap: wrap;
+  }
+
+  .panel-title {
+    margin: 0;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .panel-meta {
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+
+  .setting-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 20px;
+    padding: 12px 15px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .setting-row:last-child {
+    border-bottom: none;
+  }
+
+  .setting-row.stacked {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .setting-row.disabled {
+    opacity: 0.5;
+    pointer-events: none;
+  }
+
+  .setting-info {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .setting-label {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text-primary);
+  }
+
+  .setting-desc {
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+
+  .setting-control {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+
+  /* Controls */
+  .select,
+  .input {
+    background: var(--bg-input);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    color: var(--text-primary);
+    padding: 6px 9px;
+    font-size: 12.5px;
+    height: 30px;
+    transition: border-color 120ms ease;
+  }
+
+  .select:hover,
+  .input:hover {
+    border-color: var(--border-strong);
+  }
+
+  .select.compact {
+    width: 100%;
+    height: 28px;
+    font-size: 12px;
+    padding: 4px 8px;
+  }
+
+  .input.num {
+    width: 72px;
+    text-align: right;
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .input.path {
+    width: 300px;
+    max-width: 100%;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+  }
+
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 30px;
+    padding: 0 11px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--bg-input);
+    color: var(--text-primary);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 140ms ease, border-color 140ms ease, color 140ms ease, transform 90ms ease;
+    white-space: nowrap;
+  }
+
+  .btn:active {
+    transform: scale(0.97);
+  }
+
+  .btn:hover {
+    background: var(--bg-elevated);
+    border-color: var(--border-strong);
+  }
+
+  .btn.accent {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #0B1200;
+    font-weight: 600;
+  }
+
+  .btn.accent:hover {
+    background: var(--accent-hover);
+    border-color: var(--accent-hover);
+  }
+
+  .btn.danger {
+    color: #FF9C9F;
+    border-color: rgba(229, 72, 77, 0.35);
+    background: rgba(229, 72, 77, 0.08);
+  }
+
+  .btn.danger:hover {
+    background: rgba(229, 72, 77, 0.16);
+    border-color: rgba(229, 72, 77, 0.5);
+  }
+
+  .btn.sm {
+    height: 26px;
+    padding: 0 8px;
+    font-size: 11.5px;
+  }
+
+  .icon-btn {
+    width: 26px;
+    height: 26px;
+    padding: 0;
+    border-radius: var(--radius-sm);
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+  }
+
+  .icon-btn:hover {
+    background: var(--bg-elevated);
+    border-color: var(--border);
+    color: var(--text-primary);
+  }
+
+  .icon-btn.del:hover {
+    color: #FF8E92;
+    background: var(--rec-soft);
+    border-color: var(--rec-border);
+  }
+
+  /* Segmented Control */
+  .segmented {
+    display: inline-flex;
+    background: var(--bg-app);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 2px;
+    gap: 2px;
+  }
+
+  .seg-btn {
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    padding: 4px 10px;
+    border-radius: 3px;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 150ms ease, color 150ms ease, transform 90ms ease;
+    white-space: nowrap;
+  }
+
+  .seg-btn:active {
+    transform: scale(0.96);
+  }
+
+  .seg-btn:hover {
+    color: var(--text-primary);
+  }
+
+  .seg-btn.active {
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+  }
+
+  .seg-btn.active.accent-seg {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  /* Toggle Switch (Windows 11 Fluent-style, centered with spring + press-stretch) */
+  .toggle {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    width: 40px;
+    height: 22px;
+    flex-shrink: 0;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  .toggle.sm {
+    width: 34px;
+    height: 18px;
+  }
+
+  .toggle input {
+    position: absolute;
+    opacity: 0;
+    width: 0;
+    height: 0;
+  }
+
+  .toggle-track {
+    position: absolute;
+    inset: 0;
+    border-radius: 999px;
+    background: #20262F;
+    border: 1px solid #3A4352;
+    transition: background 180ms ease, border-color 180ms ease, box-shadow 180ms ease;
+  }
+
+  .toggle:hover .toggle-track {
+    background: #262D38;
+    border-color: #4F5B6E;
+  }
+
+  .toggle input:focus-visible + .toggle-track {
+    box-shadow: 0 0 0 2px var(--bg-panel), 0 0 0 3px var(--accent);
+  }
+
+  .toggle-thumb {
+    position: absolute;
+    top: 50%;
+    left: 3px;
+    width: 14px;
+    height: 14px;
+    border-radius: 999px;
+    background: #A8B3C0;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
+    transform: translate(0, -50%);
+    transition: transform 220ms cubic-bezier(0.34, 1.45, 0.64, 1), width 140ms ease, background 160ms ease, box-shadow 160ms ease;
+    pointer-events: none;
+  }
+
+  .toggle:hover .toggle-thumb {
+    background: #E2E8F0;
+    transform: translate(0, -50%) scale(1.08);
+  }
+
+  .toggle:active .toggle-thumb {
+    width: 17px;
+    transform: translate(0, -50%);
+  }
+
+  .toggle input:checked + .toggle-track {
+    background: var(--accent);
+    border-color: var(--accent);
+  }
+
+  .toggle:hover input:checked + .toggle-track {
+    background: var(--accent-hover);
+    border-color: var(--accent-hover);
+  }
+
+  .toggle input:checked + .toggle-track .toggle-thumb {
+    background: #FFFFFF;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+    transform: translate(18px, -50%);
+  }
+
+  .toggle:hover input:checked + .toggle-track .toggle-thumb {
+    background: #FFFFFF;
+    transform: translate(18px, -50%) scale(1.08);
+  }
+
+  .toggle:active input:checked + .toggle-track .toggle-thumb {
+    width: 17px;
+    transform: translate(15px, -50%);
+  }
+
+  /* Compact Toggle */
+  .toggle.sm .toggle-thumb {
+    left: 2px;
+    width: 12px;
+    height: 12px;
+  }
+
+  .toggle.sm:active .toggle-thumb {
+    width: 15px;
+    transform: translate(0, -50%);
+  }
+
+  .toggle.sm input:checked + .toggle-track .toggle-thumb {
+    transform: translate(16px, -50%);
+  }
+
+  .toggle.sm:hover input:checked + .toggle-track .toggle-thumb {
+    transform: translate(16px, -50%) scale(1.08);
+  }
+
+  .toggle.sm:active input:checked + .toggle-track .toggle-thumb {
+    width: 15px;
+    transform: translate(13px, -50%);
+  }
+
+  /* Range Sliders */
+  .range {
+    -webkit-appearance: none;
+    appearance: none;
+    height: 4px;
+    border-radius: 2px;
+    background: #2A313C;
+    outline: none;
+    cursor: pointer;
+    width: 180px;
+  }
+
+  .range.wide {
+    width: 100%;
+  }
+
+  .range::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 13px;
+    height: 13px;
+    border-radius: 50%;
+    background: var(--accent);
+    border: 2px solid var(--bg-panel);
+    cursor: pointer;
+  }
+
+  .range::-moz-range-thumb {
+    width: 13px;
+    height: 13px;
+    border-radius: 50%;
+    background: var(--accent);
+    border: 2px solid var(--bg-panel);
+    cursor: pointer;
+  }
+
+  .preset-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .preset-pill {
+    padding: 3px 9px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--bg-input);
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    font-family: var(--font-mono);
+    cursor: pointer;
+    transition: background 140ms ease, color 140ms ease, border-color 140ms ease, transform 90ms ease;
+  }
+
+  .preset-pill:active {
+    transform: scale(0.95);
+  }
+
+  .preset-pill:hover {
+    color: var(--text-primary);
+    border-color: var(--border-strong);
+  }
+
+  .preset-pill.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+  }
+
+  .inline-custom {
+    display: none;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .inline-custom.visible {
+    display: inline-flex;
+  }
+
+  .inline-custom span {
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+
+  /* Filter Tabs */
+  .filter-tabs {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    background: var(--bg-app);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 2px;
+  }
+
+  .filter-tab {
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    padding: 3px 9px;
+    border-radius: 3px;
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .filter-tab:hover {
+    color: var(--text-primary);
+  }
+
+  .filter-tab.active {
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+  }
+
+  /* Recent Recordings List */
+  .recent-list {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .recent-row {
+    display: grid;
+    grid-template-columns: 96px minmax(0, 1.8fr) 92px 110px 84px 104px auto;
+    align-items: center;
+    gap: 12px;
+    padding: 9px 15px;
+    border-bottom: 1px solid var(--border-subtle);
+    transition: background 100ms ease;
+  }
+
+  .recent-row:last-child {
+    border-bottom: none;
+  }
+
+  .recent-row:hover {
+    background: var(--bg-panel-hover);
+  }
+
+  .thumb {
+    width: 96px;
+    height: 54px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: #101419;
+    position: relative;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+
+  .thumb-dur {
+    position: absolute;
+    right: 4px;
+    bottom: 4px;
+    background: rgba(10, 12, 15, 0.85);
+    color: #E8ECEF;
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    padding: 1px 4px;
+    border-radius: 2px;
+  }
+
+  .recent-name-cell {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .recent-name {
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .recent-meta-mobile {
+    font-size: 11px;
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .type-pill {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 2px 7px;
+    border-radius: 3px;
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    border: 1px solid transparent;
+    width: fit-content;
+  }
+
+  .type-pill.recording {
+    background: var(--rec-soft);
+    color: #FF9C9F;
+    border-color: var(--rec-border);
+  }
+
+  .type-pill.replay {
+    background: var(--accent-soft);
+    color: var(--accent);
+    border-color: var(--accent-border);
+  }
+
+  .type-pill.screenshot {
+    background: var(--amber-soft);
+    color: #F0BC5E;
+    border-color: rgba(217, 155, 38, 0.35);
+  }
+
+  .recent-col {
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+
+  .recent-actions {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+  }
+
+  .empty-state {
+    padding: 28px 16px;
+    text-align: center;
+    color: var(--text-muted);
+    font-size: 12.5px;
+  }
+
+  /* Audio Level Meter */
+  .meter-wrap {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+  }
+
+  .meter-track {
+    flex: 1;
+    height: 6px;
+    border-radius: 3px;
+    background: #1C2128;
+    border: 1px solid var(--border-subtle);
+    overflow: hidden;
+  }
+
+  .meter-fill {
+    height: 100%;
+    width: 0%;
+    background: var(--accent);
+    transition: width 160ms linear;
+  }
+
+  .meter-fill.muted {
+    width: 0% !important;
+    background: var(--text-muted);
+  }
+
+  .meter-label {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+    width: 44px;
+    text-align: right;
+  }
+
+  /* Keybind Button */
+  .keybind-btn {
+    min-width: 128px;
+    height: 28px;
+    padding: 0 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--bg-input);
+    color: var(--text-primary);
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    cursor: pointer;
+    text-align: center;
+    transition: border-color 120ms ease, background 120ms ease;
+  }
+
+  .keybind-btn:hover {
+    border-color: var(--border-strong);
+    background: var(--bg-elevated);
+  }
+
+  .keybind-btn.listening {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  /* Info Strip */
+  .info-strip {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  .info-box {
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 10px 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .info-box-label {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .info-box-val {
+    font-size: 14px;
+    font-weight: 600;
+    font-family: var(--font-mono);
+    color: var(--text-primary);
+  }
+
+  /* Bottom Status Bar */
+  .statusbar {
+    height: var(--statusbar-h);
+    min-height: var(--statusbar-h);
+    background: var(--bg-chrome);
+    border-top: 1px solid var(--border-subtle);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 12px;
+    font-size: 11px;
+    color: var(--text-muted);
+    gap: 12px;
+    overflow: hidden;
+  }
+
+  .status-group {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    min-width: 0;
+  }
+
+  .status-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+  }
+
+  .status-item strong {
+    color: var(--text-secondary);
+    font-weight: 500;
+  }
+
+  .status-dot-sm {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+    flex-shrink: 0;
+  }
+
+  .status-dot-sm.rec {
+    background: var(--rec);
+    animation: recPulse 1.6s ease-in-out infinite;
+  }
+
+  .status-dot-sm.off {
+    background: var(--text-muted);
+  }
+
+  /* Modals */
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(5, 7, 10, 0.72);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    z-index: 100;
+  }
+
+  .modal-backdrop.open {
+    display: flex;
+  }
+
+  .modal {
+    width: 100%;
+    max-width: 520px;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-lg);
+    overflow: hidden;
+    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.6);
+  }
+
+  .modal.wide {
+    max-width: 680px;
+  }
+
+  .modal-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 12px 16px;
+    background: var(--bg-chrome);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .modal-title {
+    margin: 0;
+    font-size: 13.5px;
+    font-weight: 600;
+  }
+
+  .modal-body {
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .modal-footer {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    padding: 10px 16px;
+    background: var(--bg-chrome);
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .folder-list {
+    display: flex;
+    flex-direction: column;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    overflow: hidden;
+    background: var(--bg-app);
+  }
+
+  .folder-option {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 9px 12px;
+    border: none;
+    border-bottom: 1px solid var(--border-subtle);
+    background: transparent;
+    color: var(--text-secondary);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .folder-option:last-child {
+    border-bottom: none;
+  }
+
+  .folder-option:hover {
+    background: var(--bg-panel-hover);
+    color: var(--text-primary);
+  }
+
+  .folder-option.selected {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .preview-stage {
+    width: 100%;
+    aspect-ratio: 16 / 9;
+    background: #0B0D10;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    position: relative;
+    overflow: hidden;
+  }
+
+  .preview-meta-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .preview-meta-item {
+    background: var(--bg-app);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    padding: 8px 10px;
+  }
+
+  .preview-meta-item span {
+    display: block;
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
+  .preview-meta-item strong {
+    display: block;
+    font-size: 12px;
+    font-family: var(--font-mono);
+    color: var(--text-primary);
+    margin-top: 2px;
+  }
+
+  /* Toast Notifications */
+  .toast-container {
+    position: fixed;
+    right: 16px;
+    bottom: 40px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    z-index: 200;
+    pointer-events: none;
+  }
+
+  .toast {
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-strong);
+    border-left: 3px solid var(--accent);
+    color: var(--text-primary);
+    padding: 8px 12px;
+    border-radius: var(--radius-sm);
+    font-size: 12px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+    max-width: 340px;
+    opacity: 0;
+    transform: translateY(6px);
+    transition: opacity 160ms ease, transform 160ms ease;
+  }
+
+  .toast.show {
+    opacity: 1;
+    transform: translateY(0);
+  }
+
+  .toast.rec {
+    border-left-color: var(--rec);
+  }
+
+  /* Responsive Breakpoints */
+  @media (max-width: 980px) {
+    .overview-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .recent-row {
+      grid-template-columns: 80px minmax(0, 1.8fr) 82px 92px auto;
+    }
+
+    .recent-col.hide-md {
+      display: none;
+    }
+
+    .thumb {
+      width: 80px;
+      height: 45px;
+    }
+  }
+
+  @media (max-width: 760px) {
+    .nav-rail {
+      width: 52px;
+      min-width: 52px;
+      padding: 10px 6px;
+    }
+
+    .nav-label,
+    .nav-section-label,
+    .nav-badge,
+    .rail-footer {
+      display: none;
+    }
+
+    .nav-item {
+      justify-content: center;
+      padding: 9px 0;
+    }
+
+    .action-bar {
+      grid-template-columns: 1fr;
+    }
+
+    .main-viewport {
+      padding: 14px 14px 20px;
+    }
+
+    .hw-pill {
+      display: none;
+    }
+
+    .input.path {
+      width: 210px;
+    }
+
+    .preview-meta-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+
+  @media (max-width: 560px) {
+    .overview-grid {
+      grid-template-columns: 1fr;
+    }
+
+    .info-strip {
+      grid-template-columns: 1fr;
+    }
+
+    .setting-row {
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 10px;
+    }
+
+    .setting-control {
+      width: 100%;
+      justify-content: flex-start;
+    }
+
+    .recent-row {
+      grid-template-columns: 64px minmax(0, 1fr) auto;
+    }
+
+    .recent-col,
+    .type-pill-col {
+      display: none;
+    }
+
+    .thumb {
+      width: 64px;
+      height: 36px;
+    }
+
+    .statusbar .hide-sm {
+      display: none;
+    }
+  }
+</style>
+</head>
+<body>
+<div class="app-shell" id="appShell">
+
+  <!-- Windows Utility Titlebar -->
+  <header class="titlebar">
+    <div class="titlebar-left">
+      <div class="brand-mini">
+        <svg width="16" height="16" viewBox="0 0 32 32" aria-hidden="true">
+          <rect x="2" y="2" width="28" height="28" rx="6" fill="#161A20" stroke="#2D3542" stroke-width="2"/>
+          <path d="M9 12.5V9H12.5M19.5 9H23V12.5M23 19.5V23H19.5M12.5 23H9V19.5" fill="none" stroke="#E8ECEF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          <rect x="13" y="13" width="6" height="6" rx="1.2" fill="#76B900"/>
+        </svg>
+        <span>FrameVault</span>
+      </div>
+      <div class="hw-pill" title="Detected GPU Hardware Encoder">
+        <span class="dot"></span>
+        <span>RTX 4080 · NVENC</span>
+      </div>
+      <div class="titlebar-status ready" id="titlebarStatus">
+        <span class="status-dot"></span>
+        <span id="titlebarStatusText">Standby</span>
+      </div>
+    </div>
+
+    <div class="titlebar-controls">
+      <button class="win-btn" id="btnCompactToggle" title="Toggle compact preview window">
+        <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2">
+          <rect x="1.5" y="1.5" width="9" height="9" rx="1"/>
+          <line x1="1.5" y1="4.2" x2="10.5" y2="4.2"/>
+        </svg>
+      </button>
+      <button class="win-btn" id="btnWinMin" title="Minimize to system tray">
+        <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3">
+          <line x1="2" y1="6" x2="10" y2="6"/>
+        </svg>
+      </button>
+      <button class="win-btn close" id="btnWinClose" title="Close (Prototype Preview)">
+        <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3">
+          <line x1="2.5" y1="2.5" x2="9.5" y2="9.5"/>
+          <line x1="9.5" y1="2.5" x2="2.5" y2="9.5"/>
+        </svg>
+      </button>
+    </div>
+  </header>
+
+  <!-- Main Workspace -->
+  <div class="workspace">
+
+    <!-- Left Navigation Rail -->
+    <nav class="nav-rail" aria-label="Primary navigation">
+      <div>
+        <div class="nav-group">
+          <div class="nav-section-label">Capture</div>
+          <button class="nav-item active" data-view="dashboard" title="Dashboard">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="2" y="2" width="5" height="5" rx="1"/>
+              <rect x="9" y="2" width="5" height="5" rx="1"/>
+              <rect x="2" y="9" width="5" height="5" rx="1"/>
+              <rect x="9" y="9" width="5" height="5" rx="1"/>
+            </svg>
+            <span class="nav-label">Dashboard</span>
+          </button>
+        </div>
+
+        <div class="nav-group">
+          <div class="nav-section-label">Settings</div>
+          <button class="nav-item" data-view="replay" title="Instant Replay">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M2.5 8a5.5 5.5 0 1 1 1.6 3.9"/>
+              <path d="M2.5 4.5v3.5H6"/>
+              <path d="M8 5.2V8l2 1.2"/>
+            </svg>
+            <span class="nav-label">Instant Replay</span>
+            <span class="nav-badge on" id="navReplayBadge">ON</span>
+          </button>
+
+          <button class="nav-item" data-view="recording" title="Recording">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="1.8" y="3.5" width="8.8" height="9" rx="1.4"/>
+              <path d="M10.6 6.4l3.6-1.9v7l-3.6-1.9"/>
+            </svg>
+            <span class="nav-label">Recording</span>
+          </button>
+
+          <button class="nav-item" data-view="audio" title="Audio">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M2.5 6.2H5l3.3-2.8v9.2L5 9.8H2.5z"/>
+              <path d="M11 5.6a3.4 3.4 0 0 1 0 4.8"/>
+              <path d="M12.9 3.8a6 6 0 0 1 0 8.4"/>
+            </svg>
+            <span class="nav-label">Audio</span>
+          </button>
+
+          <button class="nav-item" data-view="general" title="General">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="8" cy="8" r="2.2"/>
+              <path d="M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1"/>
+            </svg>
+            <span class="nav-label">General</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="rail-footer">
+        <div class="rail-meta-row">
+          <span>Encoder</span>
+          <span class="rail-meta-value" id="railEncoder">NVENC · HEVC</span>
+        </div>
+        <div class="rail-meta-row">
+          <span>Replay Buffer</span>
+          <span class="rail-meta-value" id="railBuffer">1.88 GB RAM</span>
+        </div>
+        <div class="rail-meta-row">
+          <span>UI Prototype</span>
+          <span class="rail-meta-value">v1.0.0-ui</span>
+        </div>
+      </div>
+    </nav>
+
+    <!-- Scrollable Main Content Viewport -->
+    <main class="main-viewport">
+
+      <!-- 1. MAIN DASHBOARD -->
+      <section class="view active" id="view-dashboard" aria-label="Main Dashboard">
+        <div class="view-header">
+          <div class="view-title-block">
+            <svg class="brand-logo-lg" viewBox="0 0 36 36" aria-hidden="true">
+              <rect x="2" y="2" width="32" height="32" rx="7" fill="#161A20" stroke="#2B3340" stroke-width="2"/>
+              <path d="M10 14V10H14M22 10H26V14M26 22V26H22M14 26H10V22" fill="none" stroke="#E8ECEF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+              <rect x="14.5" y="14.5" width="7" height="7" rx="1.4" fill="#76B900"/>
+            </svg>
+            <div>
+              <h1 class="view-title">FrameVault</h1>
+              <p class="view-subtitle">Capture Everything. Keep Every Moment.</p>
+            </div>
+          </div>
+
+          <div class="status-badge" id="dashStatusBadge">
+            <span class="dot"></span>
+            <span id="dashStatusText">Standby · Ready to Capture</span>
+          </div>
+        </div>
+
+        <!-- Primary Actions -->
+        <div class="action-bar">
+          <button class="action-btn primary" id="btnRecordToggle">
+            <span class="action-icon" id="recordBtnIcon">
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
+                <circle cx="8" cy="8" r="5"/>
+              </svg>
+            </span>
+            <span class="action-text">
+              <span class="action-title" id="recordBtnTitle">Start Recording</span>
+              <span class="action-meta mono" id="recordBtnMeta">1080p · 60 FPS · MP4</span>
+            </span>
+            <span class="kbd" id="kbdHintRecord">Alt+F9</span>
+          </button>
+
+          <button class="action-btn" id="btnSaveReplay">
+            <span class="action-icon" style="color: var(--accent);">
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M2.5 8a5.5 5.5 0 1 1 1.6 3.9"/>
+                <path d="M2.5 4.5v3.5H6"/>
+              </svg>
+            </span>
+            <span class="action-text">
+              <span class="action-title">Save Replay</span>
+              <span class="action-meta mono" id="replayBtnMeta">Last 5m 00s</span>
+            </span>
+            <span class="kbd" id="kbdHintReplay">Alt+F10</span>
+          </button>
+
+          <button class="action-btn" id="btnScreenshot">
+            <span class="action-icon" style="color: var(--text-primary);">
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M2.5 5.5h2l1.2-2h4.6l1.2 2h2a1 1 0 0 1 1 1v5.8a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1V6.5a1 1 0 0 1 1-1z"/>
+                <circle cx="8" cy="9.2" r="2.3"/>
+              </svg>
+            </span>
+            <span class="action-text">
+              <span class="action-title">Screenshot</span>
+              <span class="action-meta">Full screen · PNG</span>
+            </span>
+            <span class="kbd" id="kbdHintShot">Alt+F1</span>
+          </button>
+        </div>
+
+        <!-- Compact 4-Tile Capture Overview -->
+        <div class="overview-grid">
+          <div class="stat-tile">
+            <div class="stat-top">
+              <span class="stat-label">Instant Replay</span>
+              <label class="toggle sm" title="Toggle Instant Replay">
+                <input type="checkbox" id="dashReplayToggle" checked>
+                <span class="toggle-track"><span class="toggle-thumb"></span></span>
+              </label>
+            </div>
+            <div class="stat-value mono" id="dashReplayDur">5m 00s</div>
+            <div class="stat-sub">
+              <span id="dashReplayState">Buffer active</span>
+              <button class="link-btn" data-jump="replay">Configure</button>
+            </div>
+          </div>
+
+          <div class="stat-tile">
+            <div class="stat-top">
+              <span class="stat-label">Selected Display</span>
+            </div>
+            <select class="select compact" id="dashDisplaySelect" aria-label="Selected display">
+              <option value="display1">Display 1 — Primary (Entire Screen · 2560×1440 @ 144 Hz)</option>
+              <option value="display2">Display 2 — Secondary (Entire Screen · 1920×1080 @ 60 Hz)</option>
+            </select>
+            <div class="stat-sub">
+              <span>Entire Screen Capture</span>
+              <span class="mono" id="dashDisplayTag">DP-1</span>
+            </div>
+          </div>
+
+          <div class="stat-tile">
+            <div class="stat-top">
+              <span class="stat-label">Resolution &amp; FPS</span>
+            </div>
+            <div class="stat-value mono" id="dashResFps">Native · 60 FPS</div>
+            <div class="stat-sub">
+              <span class="mono" id="dashCodecBitrate">HEVC · 45 Mbps</span>
+              <button class="link-btn" data-jump="recording">Configure</button>
+            </div>
+          </div>
+
+          <div class="stat-tile">
+            <div class="stat-top">
+              <span class="stat-label">Audio Status</span>
+              <button class="link-btn" data-jump="audio">Mixer</button>
+            </div>
+            <div class="audio-quick-list">
+              <div class="audio-quick-row">
+                <button class="audio-quick-btn" id="dashSysToggle" title="Toggle System Audio">
+                  <span class="dot"></span>
+                  <span>System</span>
+                </button>
+                <span class="mono" id="dashSysVol">85%</span>
+              </div>
+              <div class="audio-quick-row">
+                <button class="audio-quick-btn" id="dashMicToggle" title="Toggle Microphone">
+                  <span class="dot"></span>
+                  <span>Mic</span>
+                </button>
+                <span class="mono" id="dashMicVol">72%</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Recent Recordings -->
+        <div class="panel">
+          <div class="panel-header">
+            <div style="display:flex;align-items:center;gap:10px;">
+              <h2 class="panel-title">Recent Recordings</h2>
+              <span class="panel-meta mono" id="recentCount">5 items</span>
+            </div>
+            <div class="filter-tabs" role="tablist" aria-label="Filter captures">
+              <button class="filter-tab active" data-filter="all">All</button>
+              <button class="filter-tab" data-filter="recording">Recordings</button>
+              <button class="filter-tab" data-filter="replay">Replays</button>
+              <button class="filter-tab" data-filter="screenshot">Screenshots</button>
+            </div>
+          </div>
+          <div class="recent-list" id="recentList"></div>
+        </div>
+      </section>
+
+      <!-- 2. INSTANT REPLAY SETTINGS -->
+      <section class="view" id="view-replay" aria-label="Instant Replay Settings">
+        <div class="view-header">
+          <div class="view-title-block">
+            <div>
+              <h1 class="view-title">Instant Replay Settings</h1>
+              <p class="view-subtitle">Configure the rolling NVENC memory buffer for instant clip saving.</p>
+            </div>
+          </div>
+          <div class="status-badge" id="replayStatusBadge">
+            <span class="dot"></span>
+            <span id="replayStatusText">Enabled</span>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-label">Enable Instant Replay</span>
+              <span class="setting-desc">Continuously buffers gameplay footage using NVIDIA NVENC hardware encoding.</span>
+            </div>
+            <div class="setting-control">
+              <label class="toggle">
+                <input type="checkbox" id="irEnabled" checked>
+                <span class="toggle-track"><span class="toggle-thumb"></span></span>
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <div class="info-strip">
+          <div class="info-box">
+            <span class="info-box-label">Replay Duration</span>
+            <span class="info-box-val" id="irInfoDuration">5m 00s</span>
+          </div>
+          <div class="info-box">
+            <span class="info-box-label">Estimated Buffer Size</span>
+            <span class="info-box-val" id="irInfoBuffer">1.88 GB</span>
+          </div>
+          <div class="info-box">
+            <span class="info-box-label">Estimated Output Clip</span>
+            <span class="info-box-val" id="irInfoRate">375 MB / min</span>
+          </div>
+        </div>
+
+        <div class="panel" id="irConfigPanel">
+          <div class="setting-row stacked">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;">
+              <div class="setting-info">
+                <span class="setting-label">Replay Duration</span>
+                <span class="setting-desc">Set rolling buffer length from 30 seconds up to 30 minutes.</span>
+              </div>
+              <span class="mono" style="font-size:14px;font-weight:600;color:var(--accent);" id="irDurReadout">5m 00s</span>
+            </div>
+            <input type="range" class="range wide" id="irDuration" min="30" max="1800" step="30" value="300">
+            <div class="preset-row" id="irPresets">
+              <button class="preset-pill" data-sec="30">30s</button>
+              <button class="preset-pill" data-sec="60">1m</button>
+              <button class="preset-pill" data-sec="120">2m</button>
+              <button class="preset-pill active" data-sec="300">5m</button>
+              <button class="preset-pill" data-sec="600">10m</button>
+              <button class="preset-pill" data-sec="900">15m</button>
+              <button class="preset-pill" data-sec="1800">30m</button>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-label">Resolution</span>
+              <span class="setting-desc">Output video resolution for saved Instant Replay clips.</span>
+            </div>
+            <div class="setting-control">
+              <select class="select" id="irResolution">
+                <option value="Native">Native (In-game / Desktop)</option>
+                <option value="720p">720p (1280×720)</option>
+                <option value="1080p">1080p (1920×1080)</option>
+                <option value="1440p">1440p (2560×1440)</option>
+                <option value="4K">4K (3840×2160)</option>
+                <option value="Custom">Custom</option>
+              </select>
+              <div class="inline-custom" id="irResCustomWrap">
+                <input type="number" class="input num" id="irCustomW" min="640" max="7680" value="1920" aria-label="Custom width">
+                <span>×</span>
+                <input type="number" class="input num" id="irCustomH" min="360" max="4320" value="1080" aria-label="Custom height">
+              </div>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-label">Frame Rate (FPS)</span>
+              <span class="setting-desc">Target frames per second for the replay buffer.</span>
+            </div>
+            <div class="setting-control">
+              <div class="segmented" id="irFpsSeg">
+                <button class="seg-btn" data-fps="30">30</button>
+                <button class="seg-btn active accent-seg" data-fps="60">60</button>
+                <button class="seg-btn" data-fps="120">120</button>
+                <button class="seg-btn" data-fps="Custom">Custom</button>
+              </div>
+              <div class="inline-custom" id="irFpsCustomWrap">
+                <input type="number" class="input num" id="irCustomFps" min="15" max="240" value="90" aria-label="Custom FPS">
+                <span>FPS</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-label">Custom Bitrate</span>
+              <span class="setting-desc">Higher bitrate improves detail during fast motion (5–150 Mbps).</span>
+            </div>
+            <div class="setting-control">
+              <input type="range" class="range" id="irBitrateRange" min="5" max="150" step="1" value="50">
+              <input type="number" class="input num" id="irBitrateNum" min="5" max="150" value="50" aria-label="Replay bitrate in Mbps">
+              <span class="mono" style="color:var(--text-muted);font-size:11.5px;">Mbps</span>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-label">Video Codec</span>
+              <span class="setting-desc">Select NVIDIA NVENC hardware encoder format.</span>
+            </div>
+            <div class="setting-control">
+              <div class="segmented" id="irCodecSeg">
+                <button class="seg-btn" data-codec="H.264">H.264</button>
+                <button class="seg-btn active accent-seg" data-codec="HEVC">HEVC</button>
+                <button class="seg-btn" data-codec="AV1">AV1</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel" id="irAudioPanel">
+          <div class="panel-header">
+            <h2 class="panel-title">Audio Configuration</h2>
+            <span class="panel-meta">Applies to Instant Replay buffer</span>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-label">Audio Track Mode</span>
+              <span class="setting-desc">Mix all sources together or isolate System and Mic tracks for editing.</span>
+            </div>
+            <div class="setting-control">
+              <div class="segmented" id="irAudioTrackSeg">
+                <button class="seg-btn" data-track="single">Single Track (Mixed)</button>
+                <button class="seg-btn active accent-seg" data-track="separate">Separate Tracks</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-label">Include System Audio</span>
+              <span class="setting-desc">Capture game and desktop audio in saved replays.</span>
+            </div>
+            <div class="setting-control">
+              <label class="toggle">
+                <input type="checkbox" id="irIncludeSys" checked>
+                <span class="toggle-track"><span class="toggle-thumb"></span></span>
+              </label>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-label">Include Microphone</span>
+              <span class="setting-desc">Capture microphone input in saved replays.</span>
+            </div>
+            <div class="setting-control">
+              <label class="toggle">
+                <input type="checkbox" id="irIncludeMic" checked>
+                <span class="toggle-track"><span class="toggle-thumb"></span></span>
+              </label>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-label">Audio Bitrate</span>
+              <span class="setting-desc">AAC encoding quality per audio track.</span>
+            </div>
+            <div class="setting-control">
+              <select class="select" id="irAudioBitrate">
+                <option value="128">128 kbps</option>
+                <option value="192" selected>192 kbps</option>
+                <option value="256">256 kbps</option>
+                <option value="320">320 kbps</option>
+              </select>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. RECORDING SETTINGS -->
+      <section class="view" id="view-recording" aria-label="Recording Settings">
+        <div class="view-header">
+          <div class="view-title-block">
+            <div>
+              <h1 class="view-title">Recording Settings</h1>
+              <p class="view-subtitle">Configure manual full-screen video capture quality, format, and output path.</p>
+            </div>
+          </div>
+          <div class="status-badge">
+            <span class="dot"></span>
+            <span class="mono" id="recEstBadge">~338 MB / min</span>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-label">Resolution</span>
+              <span class="setting-desc">Output frame size for manual recordings.</span>
+            </div>
+            <div class="setting-control">
+              <select class="select" id="recResolution">
+                <option value="Native" selected>Native (2560×1440)</option>
+                <option value="720p">720p (1280×720)</option>
+                <option value="1080p">1080p (1920×1080)</option>
+                <option value="1440p">1440p (2560×1440)</option>
+                <option value="4K">4K (3840×2160)</option>
+                <option value="Custom">Custom</option>
+              </select>
+              <div class="inline-custom" id="recResCustomWrap">
+                <input type="number" class="input num" id="recCustomW" min="640" max="7680" value="2560" aria-label="Custom recording width">
+                <span>×</span>
+                <input type="number" class="input num" id="recCustomH" min="360" max="4320" value="1440" aria-label="Custom recording height">
+              </div>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-label">Frame Rate</span>
+              <span class="setting-desc">Target FPS captured from the active display.</span>
+            </div>
+            <div class="setting-control">
+              <div class="segmented" id="recFpsSeg">
+                <button class="seg-btn" data-fps="30">30</button>
+                <button class="seg-btn active accent-seg" data-fps="60">60</button>
+                <button class="seg-btn" data-fps="120">120</button>
+                <button class="seg-btn" data-fps="Custom">Custom</button>
+              </div>
+              <div class="inline-custom" id="recFpsCustomWrap">
+                <input type="number" class="input num" id="recCustomFps" min="15" max="240" value="144" aria-label="Custom recording FPS">
+                <span>FPS</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-label">Bitrate</span>
+              <span class="setting-desc">Video data rate for NVENC recording (5–200 Mbps).</span>
+            </div>
+            <div class="setting-control">
+              <input type="range" class="range" id="recBitrateRange" min="5" max="200" step="1" value="45">
+              <input type="number" class="input num" id="recBitrateNum" min="5" max="200" value="45" aria-label="Recording bitrate in Mbps">
+              <span class="mono" style="color:var(--text-muted);font-size:11.5px;">Mbps</span>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-label">Video Codec</span>
+              <span class="setting-desc">HEVC and AV1 offer smaller files at comparable visual quality.</span>
+            </div>
+            <div class="setting-control">
+              <div class="segmented" id="recCodecSeg">
+                <button class="seg-btn" data-codec="H.264">H.264</button>
+                <button class="seg-btn active accent-seg" data-codec="HEVC">HEVC</button>
+                <button class="seg-btn" data-codec="AV1">AV1</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-label">Recording Format</span>
+              <span class="setting-desc">MP4 for broad compatibility; MKV for crash-safe multi-track capture.</span>
+            </div>
+            <div class="setting-control">
+              <div class="segmented" id="recFormatSeg">
+                <button class="seg-btn active accent-seg" data-format="MP4">MP4</button>
+                <button class="seg-btn" data-format="MKV">MKV</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <h2 class="panel-title">Storage</h2>
+            <span class="panel-meta">Local output directory</span>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-label">Recording Save Location</span>
+              <span class="setting-desc">Destination folder for recordings and saved Instant Replays.</span>
+            </div>
+            <div class="setting-control">
+              <input type="text" class="input path" id="recSavePath" value="C:\Users\User\Videos\FrameVault" aria-label="Recording save location">
+              <button class="btn" data-browse="recording">Browse...</button>
+              <button class="btn" data-open="recording">Open</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 4. AUDIO SETTINGS -->
+      <section class="view" id="view-audio" aria-label="Audio Settings">
+        <div class="view-header">
+          <div class="view-title-block">
+            <div>
+              <h1 class="view-title">Audio Settings</h1>
+              <p class="view-subtitle">Select capture devices and balance system and microphone input levels.</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <h2 class="panel-title">System Audio</h2>
+            <label class="toggle">
+              <input type="checkbox" id="audioSysEnabled" checked>
+              <span class="toggle-track"><span class="toggle-thumb"></span></span>
+            </label>
+          </div>
+          <div id="audioSysControls">
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label">Output Device</span>
+                <span class="setting-desc">Loopback device used to record game and desktop audio.</span>
+              </div>
+              <div class="setting-control">
+                <select class="select" id="audioSysDevice">
+                  <option>Default — Headphones (HyperX Cloud Alpha)</option>
+                  <option>Speakers (Realtek High Definition Audio)</option>
+                  <option>DELL S2721DGF (NVIDIA High Definition Audio)</option>
+                  <option>Voicemeeter Input (VB-Audio Virtual Cable)</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label">Volume</span>
+                <span class="setting-desc">Master gain applied to the captured system audio track.</span>
+              </div>
+              <div class="setting-control">
+                <input type="range" class="range" id="audioSysVol" min="0" max="100" value="85">
+                <span class="mono" style="width:40px;text-align:right;" id="audioSysVolVal">85%</span>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label">Signal Level</span>
+                <span class="setting-desc">Simulated real-time loopback monitor.</span>
+              </div>
+              <div class="setting-control" style="min-width:240px;flex:1;max-width:340px;">
+                <div class="meter-wrap">
+                  <div class="meter-track"><div class="meter-fill" id="meterSys"></div></div>
+                  <span class="meter-label" id="meterSysDb">-14 dB</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <h2 class="panel-title">Microphone</h2>
+            <label class="toggle">
+              <input type="checkbox" id="audioMicEnabled" checked>
+              <span class="toggle-track"><span class="toggle-thumb"></span></span>
+            </label>
+          </div>
+          <div id="audioMicControls">
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label">Input Device</span>
+                <span class="setting-desc">Microphone captured for voice commentary.</span>
+              </div>
+              <div class="setting-control">
+                <select class="select" id="audioMicDevice">
+                  <option>Default — HyperX QuadCast S (USB)</option>
+                  <option>Shure MV7 (USB Audio)</option>
+                  <option>Headset Microphone (Cloud Alpha)</option>
+                  <option>NVIDIA Broadcast Microphone</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label">Volume</span>
+                <span class="setting-desc">Input gain applied to your microphone track.</span>
+              </div>
+              <div class="setting-control">
+                <input type="range" class="range" id="audioMicVol" min="0" max="100" value="72">
+                <span class="mono" style="width:40px;text-align:right;" id="audioMicVolVal">72%</span>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <span class="setting-label">Signal Level</span>
+                <span class="setting-desc">Simulated real-time input monitor.</span>
+              </div>
+              <div class="setting-control" style="min-width:240px;flex:1;max-width:340px;">
+                <div class="meter-wrap">
+                  <div class="meter-fill" id="meterMic"></div>
+                  <span class="meter-label" id="meterMicDb">-26 dB</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 5. GENERAL SETTINGS -->
+      <section class="view" id="view-general" aria-label="General Settings">
+        <div class="view-header">
+          <div class="view-title-block">
+            <div>
+              <h1 class="view-title">General Settings</h1>
+              <p class="view-subtitle">Application startup, system tray behavior, global hotkeys, and screenshots.</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <h2 class="panel-title">System Behavior</h2>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-label">Start with Windows</span>
+              <span class="setting-desc">Automatically launch FrameVault when you sign in to Windows.</span>
+            </div>
+            <div class="setting-control">
+              <label class="toggle">
+                <input type="checkbox" id="genStartWin" checked>
+                <span class="toggle-track"><span class="toggle-thumb"></span></span>
+              </label>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-label">Minimize to system tray</span>
+              <span class="setting-desc">Keep FrameVault running silently in the notification area when minimized or closed.</span>
+            </div>
+            <div class="setting-control">
+              <label class="toggle">
+                <input type="checkbox" id="genMinTray" checked>
+                <span class="toggle-track"><span class="toggle-thumb"></span></span>
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <h2 class="panel-title">Global Keyboard Shortcuts</h2>
+            <button class="btn sm" id="btnResetShortcuts">Reset Defaults</button>
+          </div>
+          <div id="shortcutsContainer"></div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <h2 class="panel-title">Screenshots</h2>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-label">Screenshot Save Location</span>
+              <span class="setting-desc">Destination folder for captured PNG screenshots.</span>
+            </div>
+            <div class="setting-control">
+              <input type="text" class="input path" id="genShotPath" value="C:\Users\User\Pictures\FrameVault" aria-label="Screenshot save location">
+              <button class="btn" data-browse="screenshot">Browse...</button>
+              <button class="btn" data-open="screenshot">Open</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+    </main>
+  </div>
+
+  <!-- Bottom Windows-Style Status Bar -->
+  <footer class="statusbar">
+    <div class="status-group">
+      <span class="status-item">
+        <span class="status-dot-sm" id="sbDot"></span>
+        <strong id="sbState">Ready</strong>
+      </span>
+      <span class="status-item hide-sm">
+        <span>Display:</span>
+        <strong id="sbDisplay">Display 1 (2560×1440)</strong>
+      </span>
+      <span class="status-item">
+        <strong class="mono" id="sbEncoder">Native · 60 FPS · HEVC · 45 Mbps</strong>
+      </span>
+    </div>
+    <div class="status-group">
+      <span class="status-item hide-sm">
+        <span>SYS:</span>
+        <strong class="mono" id="sbSys">85%</strong>
+      </span>
+      <span class="status-item hide-sm">
+        <span>MIC:</span>
+        <strong class="mono" id="sbMic">72%</strong>
+      </span>
+    </div>
+  </footer>
+</div>
+
+<!-- Simulated Folder Picker Modal -->
+<div class="modal-backdrop" id="folderModal" role="dialog" aria-modal="true" aria-labelledby="folderModalTitle">
+  <div class="modal">
+    <div class="modal-header">
+      <h3 class="modal-title" id="folderModalTitle">Select Output Folder</h3>
+      <button class="icon-btn" id="folderModalClose" aria-label="Close">
+        <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5">
+          <line x1="2.5" y1="2.5" x2="9.5" y2="9.5"/>
+          <line x1="9.5" y1="2.5" x2="2.5" y2="9.5"/>
+        </svg>
+      </button>
+    </div>
+    <div class="modal-body">
+      <span style="font-size:12px;color:var(--text-secondary);">Simulated Windows folder picker — choose a destination path:</span>
+      <div class="folder-list" id="folderOptionsList"></div>
+      <div style="display:flex;align-items:center;gap:8px;">
+        <span style="font-size:11.5px;color:var(--text-muted);white-space:nowrap;">Path:</span>
+        <input type="text" class="input mono" id="folderCustomInput" style="flex:1;font-size:11.5px;">
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button class="btn" id="folderCancelBtn">Cancel</button>
+      <button class="btn accent" id="folderConfirmBtn">Select Folder</button>
+    </div>
+  </div>
+</div>
+
+<!-- Preview Modal -->
+<div class="modal-backdrop" id="previewModal" role="dialog" aria-modal="true" aria-labelledby="previewModalTitle">
+  <div class="modal wide">
+    <div class="modal-header">
+      <h3 class="modal-title mono" id="previewModalTitle">Capture Preview</h3>
+      <button class="icon-btn" id="previewModalClose" aria-label="Close">
+        <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5">
+          <line x1="2.5" y1="2.5" x2="9.5" y2="9.5"/>
+          <line x1="9.5" y1="2.5" x2="2.5" y2="9.5"/>
+        </svg>
+      </button>
+    </div>
+    <div class="modal-body">
+      <div class="preview-stage" id="previewStage"></div>
+      <div class="preview-meta-grid" id="previewMetaGrid"></div>
+    </div>
+    <div class="modal-footer">
+      <button class="btn" id="previewOpenFolderBtn">Open Folder</button>
+      <button class="btn accent" id="previewCloseBtn">Done</button>
+    </div>
+  </div>
+</div>
+
+<!-- Toasts -->
+<div class="toast-container" id="toastContainer" aria-live="polite"></div>
+
+<script>
+(() => {
+  'use strict';
+
+  const DEFAULT_SHORTCUTS = {
+    record: 'Alt+F9',
+    replay: 'Alt+F10',
+    screenshot: 'Alt+F1',
+    toggleMic: 'Alt+M',
+    toggleReplay: 'Alt+Shift+F10'
+  };
+
+  const SHORTCUT_LABELS = [
+    { key: 'record', label: 'Start / Stop Recording', desc: 'Toggle manual full-screen video capture.' },
+    { key: 'replay', label: 'Save Instant Replay', desc: 'Write the current rolling buffer to disk.' },
+    { key: 'screenshot', label: 'Take Screenshot', desc: 'Capture the active display as a PNG image.' },
+    { key: 'toggleMic', label: 'Toggle Microphone', desc: 'Mute or unmute microphone capture.' },
+    { key: 'toggleReplay', label: 'Toggle Instant Replay', desc: 'Enable or disable the Instant Replay buffer.' }
+  ];
+
+  const DISPLAYS = {
+    display1: { id: 'display1', short: 'Display 1 (2560×1440)', tag: 'DP-1', res: '2560×1440', hz: '144 Hz' },
+    display2: { id: 'display2', short: 'Display 2 (1920×1080)', tag: 'HDMI-1', res: '1920×1080', hz: '60 Hz' }
+  };
+
+  const FOLDER_PRESETS = {
+    recording: [
+      'C:\\Users\\User\\Videos\\FrameVault',
+      'D:\\Captures\\FrameVault\\Recordings',
+      'E:\\GameClips\\NVIDIA_Capture',
+      'C:\\Users\\User\\Videos\\Desktop'
+    ],
+    screenshot: [
+      'C:\\Users\\User\\Pictures\\FrameVault',
+      'D:\\Captures\\FrameVault\\Screenshots',
+      'C:\\Users\\User\\Pictures\\Screenshots'
+    ]
+  };
+
+  const state = {
+    activeView: 'dashboard',
+    isRecording: false,
+    recordingSeconds: 0,
+    recordingTimer: null,
+    selectedDisplay: 'display1',
+    recentFilter: 'all',
+    compactMode: false,
+
+    replay: {
+      enabled: true,
+      durationSec: 300,
+      resolution: 'Native',
+      customW: 1920,
+      customH: 1080,
+      fps: '60',
+      customFps: 90,
+      bitrate: 50,
+      codec: 'HEVC',
+      audioTrack: 'separate',
+      includeSys: true,
+      includeMic: true,
+      audioBitrate: 192
+    },
+
+    recording: {
+      resolution: 'Native',
+      customW: 2560,
+      customH: 1440,
+      fps: '60',
+      customFps: 144,
+      bitrate: 45,
+      codec: 'HEVC',
+      format: 'MP4',
+      savePath: 'C:\\Users\\User\\Videos\\FrameVault'
+    },
+
+    audio: {
+      sysEnabled: true,
+      sysDevice: 'Default — Headphones (HyperX Cloud Alpha)',
+      sysVol: 85,
+      micEnabled: true,
+      micDevice: 'Default — HyperX QuadCast S (USB)',
+      micVol: 72
+    },
+
+    general: {
+      startWithWindows: true,
+      minimizeToTray: true,
+      screenshotPath: 'C:\\Users\\User\\Pictures\\FrameVault',
+      shortcuts: { ...DEFAULT_SHORTCUTS }
+    },
+
+    captures: [
+      {
+        id: 'cap-1',
+        name: 'FrameVault_Replay_2026-12-20_18-14-02.mp4',
+        type: 'replay',
+        duration: '05:00',
+        resolution: '2560×1440',
+        fps: '60 FPS',
+        size: '1.82 GB',
+        time: '8m ago',
+        accentHue: '#76B900',
+        codec: 'HEVC'
+      },
+      {
+        id: 'cap-2',
+        name: 'FrameVault_Rec_2026-12-20_17-42-19.mp4',
+        type: 'recording',
+        duration: '12:34',
+        resolution: '2560×1440',
+        fps: '60 FPS',
+        size: '4.18 GB',
+        time: '40m ago',
+        accentHue: '#E5484D',
+        codec: 'HEVC'
+      },
+      {
+        id: 'cap-3',
+        name: 'FrameVault_Shot_2026-12-20_17-15-08.png',
+        type: 'screenshot',
+        duration: 'PNG',
+        resolution: '2560×1440',
+        fps: '—',
+        size: '3.4 MB',
+        time: '1h ago',
+        accentHue: '#D99B26',
+        codec: 'PNG'
+      },
+      {
+        id: 'cap-4',
+        name: 'FrameVault_Replay_2026-12-19_23-08-51.mkv',
+        type: 'replay',
+        duration: '02:00',
+        resolution: '1920×1080',
+        fps: '120 FPS',
+        size: '940 MB',
+        time: 'Yesterday',
+        accentHue: '#76B900',
+        codec: 'AV1'
+      },
+      {
+        id: 'cap-5',
+        name: 'FrameVault_Rec_2026-12-19_21-33-10.mp4',
+        type: 'recording',
+        duration: '28:11',
+        resolution: '2560×1440',
+        fps: '60 FPS',
+        size: '8.76 GB',
+        time: 'Yesterday',
+        accentHue: '#E5484D',
+        codec: 'H.264'
+      }
+    ]
+  };
+
+  let listeningKey = null;
+  let browseTarget = null;
+  let previewCaptureId = null;
+
+  // Helpers
+  const $ = (id) => document.getElementById(id);
+
+  function formatDurationShort(sec) {
+    if (sec < 60) return `${sec}s`;
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return `${m}m ${String(s).padStart(2, '0')}s`;
+  }
+
+  function formatTimer(sec) {
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = sec % 60;
+    if (h > 0) {
+      return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+    }
+    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+
+  function estimateMbPerMin(mbps) {
+    return (mbps * 60) / 8;
+  }
+
+  function formatSizeMB(mb) {
+    if (mb >= 1024) return `${(mb / 1024).toFixed(2)} GB`;
+    return `${Math.round(mb)} MB`;
+  }
+
+  function effectiveRes(cfg) {
+    if (cfg.resolution === 'Custom') return `${cfg.customW}×${cfg.customH}`;
+    if (cfg.resolution === 'Native') return 'Native';
+    return cfg.resolution;
+  }
+
+  function effectiveResDims(cfg) {
+    const map = {
+      '720p': '1280×720',
+      '1080p': '1920×1080',
+      '1440p': '2560×1440',
+      '4K': '3840×2160'
+    };
+    if (cfg.resolution === 'Custom') return `${cfg.customW}×${cfg.customH}`;
+    if (cfg.resolution === 'Native') return DISPLAYS[state.selectedDisplay].res;
+    return map[cfg.resolution] || DISPLAYS[state.selectedDisplay].res;
+  }
+
+  function effectiveFps(cfg) {
+    return cfg.fps === 'Custom' ? `${cfg.customFps} FPS` : `${cfg.fps} FPS`;
+  }
+
+  function stampFilename(prefix, ext) {
+    const d = new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${prefix}_${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}_${pad(d.getHours())}-${pad(d.getMinutes())}-${pad(d.getSeconds())}.${ext}`;
+  }
+
+  function showToast(message, type = 'info') {
+    const container = $('toastContainer');
+    const el = document.createElement('div');
+    el.className = `toast${type === 'rec' ? ' rec' : ''}`;
+    el.textContent = message;
+    container.appendChild(el);
+    requestAnimationFrame(() => el.classList.add('show'));
+    setTimeout(() => {
+      el.classList.remove('show');
+      setTimeout(() => el.remove(), 180);
+    }, 2800);
+  }
+
+  function buildThumbSvg(cap, large = false) {
+    const label = cap.type === 'screenshot' ? 'FRAME' : (cap.type === 'replay' ? 'REPLAY' : 'REC');
+    const accent = cap.accentHue || '#76B900';
+    return `
+      <svg viewBox="0 0 160 90" width="100%" height="100%" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+        <rect width="160" height="90" fill="#10141A"/>
+        <path d="M0 72 L38 48 L66 64 L106 30 L160 66 L160 90 L0 90 Z" fill="#171D25"/>
+        <path d="M0 78 L54 58 L92 70 L132 46 L160 62" fill="none" stroke="${accent}" stroke-opacity="0.45" stroke-width="${large ? 1.5 : 1.8}"/>
+        <rect x="10" y="10" width="18" height="12" rx="2" fill="none" stroke="#2D3746" stroke-width="1"/>
+        <circle cx="14" cy="16" r="2" fill="${accent}" fill-opacity="0.85"/>
+        <text x="148" y="20" text-anchor="end" fill="#6F7B8A" font-family="Consolas, monospace" font-size="${large ? 7.5 : 9}" letter-spacing="0.8">${label}</text>
+      </svg>
+    `;
+  }
+
+  // Navigation
+  function switchView(viewId) {
+    state.activeView = viewId;
+    document.querySelectorAll('.nav-item').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.view === viewId);
+    });
+    document.querySelectorAll('.view').forEach((sec) => {
+      sec.classList.toggle('active', sec.id === `view-${viewId}`);
+    });
+  }
+
+  // Sync UI
+  function syncUI() {
+    const disp = DISPLAYS[state.selectedDisplay];
+    const recRes = effectiveRes(state.recording);
+    const recFps = effectiveFps(state.recording);
+    const irDur = formatDurationShort(state.replay.durationSec);
+    const irBufMB = (state.replay.bitrate * state.replay.durationSec) / 8;
+    const irRateMB = estimateMbPerMin(state.replay.bitrate);
+    const recRateMB = estimateMbPerMin(state.recording.bitrate);
+
+    // Titlebar & Status Badges
+    const tbStatus = $('titlebarStatus');
+    const tbText = $('titlebarStatusText');
+    const dashBadge = $('dashStatusBadge');
+    const dashText = $('dashStatusText');
+    const sbDot = $('sbDot');
+    const sbState = $('sbState');
+
+    if (state.isRecording) {
+      const t = formatTimer(state.recordingSeconds);
+      tbStatus.className = 'titlebar-status recording';
+      tbText.textContent = `REC ${t}`;
+      dashBadge.className = 'status-badge recording';
+      dashText.textContent = `Recording · ${t}`;
+      sbDot.className = 'status-dot-sm rec';
+      sbState.textContent = `Recording (${t})`;
+    } else {
+      tbStatus.className = 'titlebar-status ready';
+      tbText.textContent = state.replay.enabled ? 'Replay Ready' : 'Standby';
+      dashBadge.className = 'status-badge';
+      dashText.textContent = 'Standby · Ready to Capture';
+      sbDot.className = state.replay.enabled ? 'status-dot-sm' : 'status-dot-sm off';
+      sbState.textContent = state.replay.enabled ? 'Ready · Replay ON' : 'Standby';
+    }
+
+    // Main Record button
+    const recBtn = $('btnRecordToggle');
+    recBtn.classList.toggle('recording', state.isRecording);
+    $('recordBtnTitle').textContent = state.isRecording ? 'Stop Recording' : 'Start Recording';
+    $('recordBtnMeta').textContent = state.isRecording
+      ? `${formatTimer(state.recordingSeconds)} · ${recRes} · ${state.recording.format}`
+      : `${recRes} · ${recFps} · ${state.recording.format}`;
+    $('recordBtnIcon').innerHTML = state.isRecording
+      ? '<svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor"><rect x="2" y="2" width="10" height="10" rx="1.5"/></svg>'
+      : '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><circle cx="8" cy="8" r="5"/></svg>';
+
+    // Replay Save button
+    $('btnSaveReplay').disabled = !state.replay.enabled;
+    $('replayBtnMeta').textContent = state.replay.enabled ? `Last ${irDur}` : 'Disabled';
+
+    // Shortcut hints
+    $('kbdHintRecord').textContent = state.general.shortcuts.record;
+    $('kbdHintReplay').textContent = state.general.shortcuts.replay;
+    $('kbdHintShot').textContent = state.general.shortcuts.screenshot;
+
+    // Dashboard overview tiles
+    $('dashReplayToggle').checked = state.replay.enabled;
+    $('dashReplayDur').textContent = irDur;
+    $('dashReplayState').textContent = state.replay.enabled ? 'Buffer active' : 'Paused';
+    $('dashDisplaySelect').value = state.selectedDisplay;
+    $('dashDisplayTag').textContent = disp.tag;
+    $('dashResFps').textContent = `${recRes} · ${recFps}`;
+    $('dashCodecBitrate').textContent = `${state.recording.codec} · ${state.recording.bitrate} Mbps`;
+
+    // Quick audio toggles
+    $('dashSysToggle').classList.toggle('muted', !state.audio.sysEnabled);
+    $('dashSysVol').textContent = state.audio.sysEnabled ? `${state.audio.sysVol}%` : 'Muted';
+    $('dashMicToggle').classList.toggle('muted', !state.audio.micEnabled);
+    $('dashMicVol').textContent = state.audio.micEnabled ? `${state.audio.micVol}%` : 'Muted';
+
+    // Nav Rail
+    const navBadge = $('navReplayBadge');
+    navBadge.textContent = state.replay.enabled ? 'ON' : 'OFF';
+    navBadge.classList.toggle('on', state.replay.enabled);
+    $('railEncoder').textContent = `NVENC · ${state.recording.codec}`;
+    $('railBuffer').textContent = state.replay.enabled ? `${formatSizeMB(irBufMB)} RAM` : 'Inactive';
+
+    // Bottom Status Bar
+    $('sbDisplay').textContent = disp.short;
+    $('sbEncoder').textContent = `${recRes} · ${recFps} · ${state.recording.codec} · ${state.recording.bitrate} Mbps`;
+    $('sbSys').textContent = state.audio.sysEnabled ? `${state.audio.sysVol}%` : 'OFF';
+    $('sbMic').textContent = state.audio.micEnabled ? `${state.audio.micVol}%` : 'OFF';
+
+    // Instant Replay Settings view
+    $('irEnabled').checked = state.replay.enabled;
+    $('replayStatusText').textContent = state.replay.enabled ? 'Enabled' : 'Disabled';
+    $('replayStatusBadge').querySelector('.dot').style.background = state.replay.enabled ? 'var(--accent)' : 'var(--text-muted)';
+    $('irConfigPanel').style.opacity = state.replay.enabled ? '1' : '0.55';
+    $('irAudioPanel').style.opacity = state.replay.enabled ? '1' : '0.55';
+    $('irInfoDuration').textContent = irDur;
+    $('irInfoBuffer').textContent = formatSizeMB(irBufMB);
+    $('irInfoRate').textContent = `${formatSizeMB(irRateMB)} / min`;
+    $('irDurReadout').textContent = irDur;
+    $('irDuration').value = state.replay.durationSec;
+    $('irPresets').querySelectorAll('.preset-pill').forEach((p) => {
+      p.classList.toggle('active', Number(p.dataset.sec) === state.replay.durationSec);
+    });
+    $('irResCustomWrap').classList.toggle('visible', state.replay.resolution === 'Custom');
+    $('irFpsCustomWrap').classList.toggle('visible', state.replay.fps === 'Custom');
+    $('irBitrateRange').value = state.replay.bitrate;
+    $('irBitrateNum').value = state.replay.bitrate;
+
+    // Recording Settings view
+    $('recEstBadge').textContent = `~${formatSizeMB(recRateMB)} / min`;
+    $('recResCustomWrap').classList.toggle('visible', state.recording.resolution === 'Custom');
+    $('recFpsCustomWrap').classList.toggle('visible', state.recording.fps === 'Custom');
+    $('recBitrateRange').value = state.recording.bitrate;
+    $('recBitrateNum').value = state.recording.bitrate;
+    $('recSavePath').value = state.recording.savePath;
+
+    // Audio Settings view
+    $('audioSysEnabled').checked = state.audio.sysEnabled;
+    $('audioSysControls').style.opacity = state.audio.sysEnabled ? '1' : '0.45';
+    $('audioSysVol').value = state.audio.sysVol;
+    $('audioSysVolVal').textContent = `${state.audio.sysVol}%`;
+    $('meterSys').classList.toggle('muted', !state.audio.sysEnabled);
+
+    $('audioMicEnabled').checked = state.audio.micEnabled;
+    $('audioMicControls').style.opacity = state.audio.micEnabled ? '1' : '0.45';
+    $('audioMicVol').value = state.audio.micVol;
+    $('audioMicVolVal').textContent = `${state.audio.micVol}%`;
+    $('meterMic').classList.toggle('muted', !state.audio.micEnabled);
+
+    // General Settings view
+    $('genShotPath').value = state.general.screenshotPath;
+  }
+
+  function renderRecent() {
+    const list = $('recentList');
+    const filtered = state.recentFilter === 'all'
+      ? state.captures
+      : state.captures.filter((c) => c.type === state.recentFilter);
+
+    $('recentCount').textContent = `${filtered.length} ${filtered.length === 1 ? 'item' : 'items'}`;
+
+    if (filtered.length === 0) {
+      list.innerHTML = `<div class="empty-state">No captures match this filter yet.</div>`;
+      return;
+    }
+
+    list.innerHTML = filtered.map((cap) => {
+      const badgeLabel = cap.type === 'screenshot' ? 'PNG' : (cap.type === 'replay' ? 'REPLAY' : 'REC');
+      return `
+        <div class="recent-row" data-id="${cap.id}">
+          <div class="thumb" data-action="preview" data-id="${cap.id}" title="Preview capture">
+            ${buildThumbSvg(cap)}
+            <span class="thumb-dur">${cap.duration}</span>
+          </div>
+          <div class="recent-name-cell">
+            <span class="recent-name mono" title="${cap.name}">${cap.name}</span>
+            <span class="recent-meta-mobile">${cap.resolution} · ${cap.fps} · ${cap.size}</span>
+          </div>
+          <div class="type-pill-col">
+            <span class="type-pill ${cap.type}">${badgeLabel}</span>
+          </div>
+          <div class="recent-col mono hide-md">${cap.resolution}</div>
+          <div class="recent-col mono">${cap.size}</div>
+          <div class="recent-col hide-md">${cap.time}</div>
+          <div class="recent-actions">
+            <button class="icon-btn" data-action="preview" data-id="${cap.id}" title="Preview">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round">
+                <polygon points="5,3 13,8 5,13"/>
+              </svg>
+            </button>
+            <button class="icon-btn" data-action="folder" data-id="${cap.id}" title="Open containing folder">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round">
+                <path d="M2 4.5a1 1 0 0 1 1-1h3l1.4 1.5H13a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1z"/>
+              </svg>
+            </button>
+            <button class="icon-btn del" data-action="delete" data-id="${cap.id}" title="Remove from list">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round">
+                <path d="M3 4.5h10M6 4.5V3h4v1.5M5 4.5l.6 8.5h4.8l.6-8.5"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+      `;
+    }).join('');
+  }
+
+  function renderShortcuts() {
+    const container = $('shortcutsContainer');
+    container.innerHTML = SHORTCUT_LABELS.map((item) => `
+      <div class="setting-row">
+        <div class="setting-info">
+          <span class="setting-label">${item.label}</span>
+          <span class="setting-desc">${item.desc}</span>
+        </div>
+        <div class="setting-control">
+          <button class="keybind-btn" data-key="${item.key}">${state.general.shortcuts[item.key]}</button>
+        </div>
+      </div>
+    `).join('');
+  }
+
+  // Capture Actions
+  function toggleRecording() {
+    if (!state.isRecording) {
+      state.isRecording = true;
+      state.recordingSeconds = 0;
+      state.recordingTimer = setInterval(() => {
+        state.recordingSeconds += 1;
+        syncUI();
+      }, 1000);
+      showToast('Recording started (UI simulation).', 'rec');
+      syncUI();
+    } else {
+      clearInterval(state.recordingTimer);
+      state.recordingTimer = null;
+      const elapsed = Math.max(1, state.recordingSeconds);
+      state.isRecording = false;
+      state.recordingSeconds = 0;
+
+      const ext = state.recording.format.toLowerCase();
+      const mb = Math.max(2, (state.recording.bitrate * elapsed) / 8);
+      state.captures.unshift({
+        id: `cap-${Date.now()}`,
+        name: stampFilename('FrameVault_Rec', ext),
+        type: 'recording',
+        duration: formatTimer(elapsed),
+        resolution: effectiveResDims(state.recording),
+        fps: effectiveFps(state.recording),
+        size: formatSizeMB(mb),
+        time: 'Just now',
+        accentHue: '#E5484D',
+        codec: state.recording.codec
+      });
+      renderRecent();
+      syncUI();
+      showToast(`Saved recording (${formatTimer(elapsed)}) to ${state.recording.savePath}`);
+    }
+  }
+
+  function saveInstantReplay() {
+    if (!state.replay.enabled) return;
+    const ext = state.recording.format.toLowerCase();
+    const mb = (state.replay.bitrate * state.replay.durationSec) / 8;
+    state.captures.unshift({
+      id: `cap-${Date.now()}`,
+      name: stampFilename('FrameVault_Replay', ext),
+      type: 'replay',
+      duration: formatTimer(state.replay.durationSec),
+      resolution: effectiveResDims(state.replay),
+      fps: effectiveFps(state.replay),
+      size: formatSizeMB(mb),
+      time: 'Just now',
+      accentHue: '#76B900',
+      codec: state.replay.codec
+    });
+    renderRecent();
+    showToast(`Saved ${formatDurationShort(state.replay.durationSec)} Instant Replay (simulated).`);
+  }
+
+  function takeScreenshot() {
+    const disp = DISPLAYS[state.selectedDisplay];
+    state.captures.unshift({
+      id: `cap-${Date.now()}`,
+      name: stampFilename('FrameVault_Shot', 'png'),
+      type: 'screenshot',
+      duration: 'PNG',
+      resolution: disp.res,
+      fps: '—',
+      size: '3.2 MB',
+      time: 'Just now',
+      accentHue: '#D99B26',
+      codec: 'PNG'
+    });
+    renderRecent();
+    showToast(`Screenshot saved to ${state.general.screenshotPath}`);
+  }
+
+  // Modals
+  function openFolderModal(target) {
+    browseTarget = target;
+    const currentPath = target === 'recording' ? state.recording.savePath : state.general.screenshotPath;
+    $('folderModalTitle').textContent = target === 'recording' ? 'Select Recording Save Location' : 'Select Screenshot Save Location';
+    $('folderCustomInput').value = currentPath;
+
+    const list = $('folderOptionsList');
+    list.innerHTML = FOLDER_PRESETS[target].map((p) => `
+      <button class="folder-option${p === currentPath ? ' selected' : ''}" data-path="${p}">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
+          <path d="M2 4.5a1 1 0 0 1 1-1h3l1.4 1.5H13a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1z"/>
+        </svg>
+        <span>${p}</span>
+      </button>
+    `).join('');
+
+    $('folderModal').classList.add('open');
+  }
+
+  function closeFolderModal() {
+    $('folderModal').classList.remove('open');
+    browseTarget = null;
+  }
+
+  function openPreviewModal(id) {
+    const cap = state.captures.find((c) => c.id === id);
+    if (!cap) return;
+    previewCaptureId = id;
+    $('previewModalTitle').textContent = cap.name;
+    $('previewStage').innerHTML = buildThumbSvg(cap, true);
+    $('previewMetaGrid').innerHTML = `
+      <div class="preview-meta-item"><span>Type</span><strong>${cap.type.toUpperCase()}</strong></div>
+      <div class="preview-meta-item"><span>Resolution</span><strong>${cap.resolution}</strong></div>
+      <div class="preview-meta-item"><span>Codec / FPS</span><strong>${cap.codec}${cap.fps !== '—' ? ' · ' + cap.fps : ''}</strong></div>
+      <div class="preview-meta-item"><span>File Size</span><strong>${cap.size}</strong></div>
+    `;
+    $('previewModal').classList.add('open');
+  }
+
+  function closePreviewModal() {
+    $('previewModal').classList.remove('open');
+    previewCaptureId = null;
+  }
+
+  // Event Binding
+  function wireSegmented(containerId, attr, onSelect) {
+    const el = $(containerId);
+    el.addEventListener('click', (e) => {
+      const btn = e.target.closest('.seg-btn');
+      if (!btn) return;
+      el.querySelectorAll('.seg-btn').forEach((b) => b.classList.remove('active', 'accent-seg'));
+      btn.classList.add('active', 'accent-seg');
+      onSelect(btn.dataset[attr]);
+      syncUI();
+    });
+  }
+
+  function initEvents() {
+    // Nav rail
+    document.querySelectorAll('.nav-item').forEach((btn) => {
+      btn.addEventListener('click', () => switchView(btn.dataset.view));
+    });
+
+    // Quick jump links
+    document.querySelectorAll('[data-jump]').forEach((btn) => {
+      btn.addEventListener('click', () => switchView(btn.dataset.jump));
+    });
+
+    // Mock window controls
+    $('btnCompactToggle').addEventListener('click', () => {
+      state.compactMode = !state.compactMode;
+      $('appShell').classList.toggle('compact-mode', state.compactMode);
+      document.body.classList.toggle('compact-backdrop', state.compactMode);
+      showToast(state.compactMode ? 'Switched to compact window preview.' : 'Expanded to full viewport.');
+    });
+    $('btnWinMin').addEventListener('click', () => {
+      showToast(state.general.minimizeToTray ? 'Minimized to Windows system tray (simulated).' : 'Minimized to taskbar (simulated).');
+    });
+    $('btnWinClose').addEventListener('click', () => {
+      showToast('Close intercepted — this is an interactive UI prototype.');
+    });
+
+    // Dashboard primary actions
+    $('btnRecordToggle').addEventListener('click', toggleRecording);
+    $('btnSaveReplay').addEventListener('click', saveInstantReplay);
+    $('btnScreenshot').addEventListener('click', takeScreenshot);
+
+    // Dashboard quick controls
+    $('dashReplayToggle').addEventListener('change', (e) => {
+      state.replay.enabled = e.target.checked;
+      showToast(`Instant Replay ${state.replay.enabled ? 'enabled' : 'disabled'}.`);
+      syncUI();
+    });
+    $('dashDisplaySelect').addEventListener('change', (e) => {
+      state.selectedDisplay = e.target.value;
+      syncUI();
+    });
+    $('dashSysToggle').addEventListener('click', () => {
+      state.audio.sysEnabled = !state.audio.sysEnabled;
+      syncUI();
+    });
+    $('dashMicToggle').addEventListener('click', () => {
+      state.audio.micEnabled = !state.audio.micEnabled;
+      syncUI();
+    });
+
+    // Recent filter tabs
+    document.querySelectorAll('.filter-tab').forEach((tab) => {
+      tab.addEventListener('click', () => {
+        state.recentFilter = tab.dataset.filter;
+        document.querySelectorAll('.filter-tab').forEach((t) => t.classList.toggle('active', t === tab));
+        renderRecent();
+      });
+    });
+
+    // Recent list delegation
+    $('recentList').addEventListener('click', (e) => {
+      const target = e.target.closest('[data-action]');
+      if (!target) return;
+      const { action, id } = target.dataset;
+      const cap = state.captures.find((c) => c.id === id);
+      if (!cap) return;
+
+      if (action === 'preview') {
+        openPreviewModal(id);
+      } else if (action === 'folder') {
+        const folder = cap.type === 'screenshot' ? state.general.screenshotPath : state.recording.savePath;
+        showToast(`Opened ${folder} (simulated).`);
+      } else if (action === 'delete') {
+        state.captures = state.captures.filter((c) => c.id !== id);
+        renderRecent();
+        showToast(`Removed ${cap.name} from recent list.`);
+      }
+    });
+
+    // Instant Replay settings
+    $('irEnabled').addEventListener('change', (e) => {
+      state.replay.enabled = e.target.checked;
+      syncUI();
+    });
+    $('irDuration').addEventListener('input', (e) => {
+      state.replay.durationSec = Number(e.target.value);
+      syncUI();
+    });
+    $('irPresets').addEventListener('click', (e) => {
+      const pill = e.target.closest('.preset-pill');
+      if (!pill) return;
+      state.replay.durationSec = Number(pill.dataset.sec);
+      syncUI();
+    });
+    $('irResolution').addEventListener('change', (e) => {
+      state.replay.resolution = e.target.value;
+      syncUI();
+    });
+    $('irCustomW').addEventListener('input', (e) => {
+      state.replay.customW = Math.max(640, Number(e.target.value) || 1920);
+      syncUI();
+    });
+    $('irCustomH').addEventListener('input', (e) => {
+      state.replay.customH = Math.max(360, Number(e.target.value) || 1080);
+      syncUI();
+    });
+    wireSegmented('irFpsSeg', 'fps', (v) => { state.replay.fps = v; });
+    $('irCustomFps').addEventListener('input', (e) => {
+      state.replay.customFps = Math.max(15, Math.min(240, Number(e.target.value) || 60));
+      syncUI();
+    });
+    $('irBitrateRange').addEventListener('input', (e) => {
+      state.replay.bitrate = Number(e.target.value);
+      syncUI();
+    });
+    $('irBitrateNum').addEventListener('input', (e) => {
+      const v = Math.max(5, Math.min(150, Number(e.target.value) || 50));
+      state.replay.bitrate = v;
+      syncUI();
+    });
+    wireSegmented('irCodecSeg', 'codec', (v) => { state.replay.codec = v; });
+    wireSegmented('irAudioTrackSeg', 'track', (v) => { state.replay.audioTrack = v; });
+    $('irIncludeSys').addEventListener('change', (e) => { state.replay.includeSys = e.target.checked; });
+    $('irIncludeMic').addEventListener('change', (e) => { state.replay.includeMic = e.target.checked; });
+    $('irAudioBitrate').addEventListener('change', (e) => { state.replay.audioBitrate = Number(e.target.value); });
+
+    // Recording settings
+    $('recResolution').addEventListener('change', (e) => {
+      state.recording.resolution = e.target.value;
+      syncUI();
+    });
+    $('recCustomW').addEventListener('input', (e) => {
+      state.recording.customW = Math.max(640, Number(e.target.value) || 2560);
+      syncUI();
+    });
+    $('recCustomH').addEventListener('input', (e) => {
+      state.recording.customH = Math.max(360, Number(e.target.value) || 1440);
+      syncUI();
+    });
+    wireSegmented('recFpsSeg', 'fps', (v) => { state.recording.fps = v; });
+    $('recCustomFps').addEventListener('input', (e) => {
+      state.recording.customFps = Math.max(15, Math.min(240, Number(e.target.value) || 60));
+      syncUI();
+    });
+    $('recBitrateRange').addEventListener('input', (e) => {
+      state.recording.bitrate = Number(e.target.value);
+      syncUI();
+    });
+    $('recBitrateNum').addEventListener('input', (e) => {
+      state.recording.bitrate = Math.max(5, Math.min(200, Number(e.target.value) || 45));
+      syncUI();
+    });
+    wireSegmented('recCodecSeg', 'codec', (v) => { state.recording.codec = v; });
+    wireSegmented('recFormatSeg', 'format', (v) => { state.recording.format = v; });
+    $('recSavePath').addEventListener('change', (e) => { state.recording.savePath = e.target.value; });
+
+    // Audio settings
+    $('audioSysEnabled').addEventListener('change', (e) => {
+      state.audio.sysEnabled = e.target.checked;
+      syncUI();
+    });
+    $('audioSysDevice').addEventListener('change', (e) => { state.audio.sysDevice = e.target.value; });
+    $('audioSysVol').addEventListener('input', (e) => {
+      state.audio.sysVol = Number(e.target.value);
+      syncUI();
+    });
+    $('audioMicEnabled').addEventListener('change', (e) => {
+      state.audio.micEnabled = e.target.checked;
+      syncUI();
+    });
+    $('audioMicDevice').addEventListener('change', (e) => { state.audio.micDevice = e.target.value; });
+    $('audioMicVol').addEventListener('input', (e) => {
+      state.audio.micVol = Number(e.target.value);
+      syncUI();
+    });
+
+    // General settings
+    $('genStartWin').addEventListener('change', (e) => {
+      state.general.startWithWindows = e.target.checked;
+      showToast(`Start with Windows ${e.target.checked ? 'enabled' : 'disabled'}.`);
+    });
+    $('genMinTray').addEventListener('change', (e) => {
+      state.general.minimizeToTray = e.target.checked;
+      showToast(`Minimize to system tray ${e.target.checked ? 'enabled' : 'disabled'}.`);
+    });
+    $('genShotPath').addEventListener('change', (e) => { state.general.screenshotPath = e.target.value; });
+
+    // Browse / Open path buttons
+    document.querySelectorAll('[data-browse]').forEach((btn) => {
+      btn.addEventListener('click', () => openFolderModal(btn.dataset.browse));
+    });
+    document.querySelectorAll('[data-open]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const path = btn.dataset.open === 'recording' ? state.recording.savePath : state.general.screenshotPath;
+        showToast(`Opened ${path} (simulated).`);
+      });
+    });
+
+    // Folder modal
+    $('folderOptionsList').addEventListener('click', (e) => {
+      const opt = e.target.closest('.folder-option');
+      if (!opt) return;
+      $('folderOptionsList').querySelectorAll('.folder-option').forEach((o) => o.classList.remove('selected'));
+      opt.classList.add('selected');
+      $('folderCustomInput').value = opt.dataset.path;
+    });
+    $('folderConfirmBtn').addEventListener('click', () => {
+      const val = $('folderCustomInput').value.trim();
+      if (val && browseTarget === 'recording') {
+        state.recording.savePath = val;
+        showToast(`Recording location set to ${val}`);
+      } else if (val && browseTarget === 'screenshot') {
+        state.general.screenshotPath = val;
+        showToast(`Screenshot location set to ${val}`);
+      }
+      closeFolderModal();
+      syncUI();
+    });
+    $('folderModalClose').addEventListener('click', closeFolderModal);
+    $('folderCancelBtn').addEventListener('click', closeFolderModal);
+    $('folderModal').addEventListener('click', (e) => {
+      if (e.target === $('folderModal')) closeFolderModal();
+    });
+
+    // Preview modal
+    $('previewModalClose').addEventListener('click', closePreviewModal);
+    $('previewCloseBtn').addEventListener('click', closePreviewModal);
+    $('previewOpenFolderBtn').addEventListener('click', () => {
+      const cap = state.captures.find((c) => c.id === previewCaptureId);
+      const path = cap && cap.type === 'screenshot' ? state.general.screenshotPath : state.recording.savePath;
+      showToast(`Opened ${path} (simulated).`);
+    });
+    $('previewModal').addEventListener('click', (e) => {
+      if (e.target === $('previewModal')) closePreviewModal();
+    });
+
+    // Shortcuts capture
+    $('shortcutsContainer').addEventListener('click', (e) => {
+      const btn = e.target.closest('.keybind-btn');
+      if (!btn) return;
+      document.querySelectorAll('.keybind-btn').forEach((b) => {
+        b.classList.remove('listening');
+        b.textContent = state.general.shortcuts[b.dataset.key];
+      });
+      listeningKey = btn.dataset.key;
+      btn.classList.add('listening');
+      btn.textContent = 'Press keys...';
+    });
+
+    $('btnResetShortcuts').addEventListener('click', () => {
+      state.general.shortcuts = { ...DEFAULT_SHORTCUTS };
+      listeningKey = null;
+      renderShortcuts();
+      syncUI();
+      showToast('Keyboard shortcuts reset to defaults.');
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        if (listeningKey) {
+          listeningKey = null;
+          renderShortcuts();
+          return;
+        }
+        closeFolderModal();
+        closePreviewModal();
+        return;
+      }
+
+      if (!listeningKey) return;
+      if (['Control', 'Alt', 'Shift', 'Meta'].includes(e.key)) return;
+
+      e.preventDefault();
+      const parts = [];
+      if (e.ctrlKey) parts.push('Ctrl');
+      if (e.altKey) parts.push('Alt');
+      if (e.shiftKey) parts.push('Shift');
+      const keyName = e.key.length === 1 ? e.key.toUpperCase() : e.key;
+      parts.push(keyName);
+      state.general.shortcuts[listeningKey] = parts.join('+');
+      const saved = listeningKey;
+      listeningKey = null;
+      renderShortcuts();
+      syncUI();
+      showToast(`Bound ${saved} shortcut to ${parts.join('+')}.`);
+    });
+
+    // Subtle simulated audio meters on the Audio view
+    setInterval(() => {
+      if (state.activeView !== 'audio') return;
+      if (state.audio.sysEnabled) {
+        const lvl = Math.min(92, Math.max(8, Math.round((state.audio.sysVol * (0.28 + Math.random() * 0.42)))));
+        $('meterSys').style.width = `${lvl}%`;
+        $('meterSysDb').textContent = `${Math.round(-48 + lvl * 0.46)} dB`;
+      } else {
+        $('meterSysDb').textContent = 'Muted';
+      }
+      if (state.audio.micEnabled) {
+        const lvl = Math.min(84, Math.max(4, Math.round((state.audio.micVol * (0.12 + Math.random() * 0.34)))));
+        $('meterMic').style.width = `${lvl}%`;
+        $('meterMicDb').textContent = `${Math.round(-54 + lvl * 0.5)} dB`;
+      } else {
+        $('meterMicDb').textContent = 'Muted';
+      }
+    }, 240);
+  }
+
+  // Boot
+  renderShortcuts();
+  renderRecent();
+  initEvents();
+  syncUI();
+})();
+</script>
+</body>
+</html>

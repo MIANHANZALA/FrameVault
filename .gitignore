@@ -1,0 +1,12 @@
+/target
+/dist
+*.log
+*.tmp
+*.mp4
+*.mkv
+*.png
+!docs/screenshots/*.png
+*.pdb
+/replay_buffer
+.DS_Store
+Thumbs.db

@@ -1,0 +1,630 @@
+use crate::error::{FrameVaultError, Result};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub const REPLAY_DURATION_PRESETS_SEC: &[u32] = &[30, 60, 120, 180, 300, 600, 900, 1800];
+pub const MIN_REPLAY_BITRATE_MBPS: u32 = 5;
+pub const MAX_REPLAY_BITRATE_MBPS: u32 = 150;
+pub const MIN_RECORD_BITRATE_MBPS: u32 = 5;
+pub const MAX_RECORD_BITRATE_MBPS: u32 = 200;
+pub const MIN_CUSTOM_DIM: u32 = 320;
+pub const MAX_CUSTOM_WIDTH: u32 = 7680;
+pub const MAX_CUSTOM_HEIGHT: u32 = 4320;
+pub const MIN_FPS: u32 = 15;
+pub const MAX_FPS: u32 = 240;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ResolutionPreset {
+    Native,
+    #[serde(rename = "720p")]
+    P720,
+    #[serde(rename = "1080p")]
+    P1080,
+    #[serde(rename = "1440p")]
+    P1440,
+    #[serde(rename = "2160p", alias = "4K")]
+    P2160,
+    Custom,
+}
+
+impl ResolutionPreset {
+    pub fn resolve(self, native_w: u32, native_h: u32, custom_w: u32, custom_h: u32) -> (u32, u32) {
+        let (w, h) = match self {
+            Self::Native => (native_w, native_h),
+            Self::P720 => (1280, 720),
+            Self::P1080 => (1920, 1080),
+            Self::P1440 => (2560, 1440),
+            Self::P2160 => (3840, 2160),
+            Self::Custom => (custom_w, custom_h),
+        };
+        // NVENC NV12 requires even dimensions.
+        (w & !1, h & !1)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Native => "Native",
+            Self::P720 => "720p",
+            Self::P1080 => "1080p",
+            Self::P1440 => "1440p",
+            Self::P2160 => "4K",
+            Self::Custom => "Custom",
+        }
+    }
+
+    pub fn all() -> &'static [ResolutionPreset] {
+        &[
+            Self::Native,
+            Self::P720,
+            Self::P1080,
+            Self::P1440,
+            Self::P2160,
+            Self::Custom,
+        ]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FpsPreset {
+    #[serde(rename = "30")]
+    F30,
+    #[serde(rename = "60")]
+    F60,
+    #[serde(rename = "120")]
+    F120,
+    Custom,
+}
+
+impl FpsPreset {
+    pub fn resolve(self, custom_fps: u32) -> u32 {
+        match self {
+            Self::F30 => 30,
+            Self::F60 => 60,
+            Self::F120 => 120,
+            Self::Custom => custom_fps.clamp(MIN_FPS, MAX_FPS),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::F30 => "30",
+            Self::F60 => "60",
+            Self::F120 => "120",
+            Self::Custom => "Custom",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VideoCodec {
+    #[serde(rename = "H.264")]
+    H264,
+    #[serde(rename = "HEVC")]
+    Hevc,
+    #[serde(rename = "AV1")]
+    Av1,
+}
+
+impl VideoCodec {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::H264 => "H.264",
+            Self::Hevc => "HEVC",
+            Self::Av1 => "AV1",
+        }
+    }
+
+    pub fn all() -> &'static [VideoCodec] {
+        &[Self::H264, Self::Hevc, Self::Av1]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ContainerFormat {
+    #[serde(rename = "MP4")]
+    Mp4,
+    #[serde(rename = "MKV")]
+    Mkv,
+}
+
+impl ContainerFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Mp4 => "mp4",
+            Self::Mkv => "mkv",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Mp4 => "MP4",
+            Self::Mkv => "MKV",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AudioTrackMode {
+    #[serde(rename = "single")]
+    SingleMixed,
+    #[serde(rename = "separate")]
+    SeparateTracks,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NvencPreset {
+    P1,
+    P2,
+    P3,
+    P4,
+    P5,
+    P6,
+    P7,
+}
+
+impl NvencPreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::P1 => "P1 (Fastest)",
+            Self::P2 => "P2",
+            Self::P3 => "P3 (Low Load)",
+            Self::P4 => "P4 (Balanced)",
+            Self::P5 => "P5 (Quality)",
+            Self::P6 => "P6",
+            Self::P7 => "P7 (Best)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InstantReplaySettings {
+    pub enabled: bool,
+    pub duration_sec: u32,
+    pub resolution: ResolutionPreset,
+    pub custom_width: u32,
+    pub custom_height: u32,
+    pub fps: FpsPreset,
+    pub custom_fps: u32,
+    pub bitrate_mbps: u32,
+    pub codec: VideoCodec,
+    pub preset: NvencPreset,
+    pub audio_track_mode: AudioTrackMode,
+    pub include_system_audio: bool,
+    pub include_microphone: bool,
+    pub audio_bitrate_kbps: u32,
+}
+
+impl Default for InstantReplaySettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            duration_sec: 300,
+            resolution: ResolutionPreset::Native,
+            custom_width: 1920,
+            custom_height: 1080,
+            fps: FpsPreset::F60,
+            custom_fps: 90,
+            bitrate_mbps: 50,
+            codec: VideoCodec::Hevc,
+            preset: NvencPreset::P4,
+            audio_track_mode: AudioTrackMode::SeparateTracks,
+            include_system_audio: true,
+            include_microphone: true,
+            audio_bitrate_kbps: 192,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RecordingSettings {
+    pub resolution: ResolutionPreset,
+    pub custom_width: u32,
+    pub custom_height: u32,
+    pub fps: FpsPreset,
+    pub custom_fps: u32,
+    pub bitrate_mbps: u32,
+    pub codec: VideoCodec,
+    pub preset: NvencPreset,
+    pub format: ContainerFormat,
+    pub save_path: String,
+    pub audio_track_mode: AudioTrackMode,
+    pub include_system_audio: bool,
+    pub include_microphone: bool,
+    pub audio_bitrate_kbps: u32,
+}
+
+impl Default for RecordingSettings {
+    fn default() -> Self {
+        Self {
+            resolution: ResolutionPreset::Native,
+            custom_width: 2560,
+            custom_height: 1440,
+            fps: FpsPreset::F60,
+            custom_fps: 120,
+            bitrate_mbps: 45,
+            codec: VideoCodec::Hevc,
+            preset: NvencPreset::P4,
+            format: ContainerFormat::Mp4,
+            save_path: default_videos_dir().to_string_lossy().to_string(),
+            audio_track_mode: AudioTrackMode::SeparateTracks,
+            include_system_audio: true,
+            include_microphone: true,
+            audio_bitrate_kbps: 192,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioSettings {
+    pub system_enabled: bool,
+    pub system_device_id: String,
+    pub system_device_name: String,
+    pub system_volume: u32,
+    pub mic_enabled: bool,
+    pub mic_device_id: String,
+    pub mic_device_name: String,
+    pub mic_volume: u32,
+}
+
+impl Default for AudioSettings {
+    fn default() -> Self {
+        Self {
+            system_enabled: true,
+            system_device_id: String::new(),
+            system_device_name: "Default Output Device".to_string(),
+            system_volume: 85,
+            mic_enabled: true,
+            mic_device_id: String::new(),
+            mic_device_name: "Default Input Device".to_string(),
+            mic_volume: 75,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShortcutSettings {
+    pub record: String,
+    pub save_replay: String,
+    pub screenshot: String,
+    pub toggle_mic: String,
+    pub toggle_replay: String,
+}
+
+impl Default for ShortcutSettings {
+    fn default() -> Self {
+        Self {
+            record: "Alt+F9".to_string(),
+            save_replay: "Alt+F10".to_string(),
+            screenshot: "Alt+F11".to_string(),
+            toggle_mic: "Alt+M".to_string(),
+            toggle_replay: "Alt+Shift+F10".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GeneralSettings {
+    pub start_with_windows: bool,
+    pub minimize_to_tray: bool,
+    pub screenshot_path: String,
+    pub shortcuts: ShortcutSettings,
+}
+
+impl Default for GeneralSettings {
+    fn default() -> Self {
+        Self {
+            start_with_windows: false,
+            minimize_to_tray: true,
+            screenshot_path: default_pictures_dir().to_string_lossy().to_string(),
+            shortcuts: ShortcutSettings::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppSettings {
+    pub selected_display: String,
+    pub replay: InstantReplaySettings,
+    pub recording: RecordingSettings,
+    pub audio: AudioSettings,
+    pub general: GeneralSettings,
+}
+
+impl AppSettings {
+    pub fn validate(&self) -> Result<()> {
+        if !(30..=1800).contains(&self.replay.duration_sec) {
+            return Err(FrameVaultError::InvalidSettings(
+                "Replay duration must be between 30 seconds and 30 minutes.".into(),
+            ));
+        }
+        if !(MIN_REPLAY_BITRATE_MBPS..=MAX_REPLAY_BITRATE_MBPS).contains(&self.replay.bitrate_mbps)
+        {
+            return Err(FrameVaultError::InvalidSettings(format!(
+                "Replay bitrate must be between {MIN_REPLAY_BITRATE_MBPS} and {MAX_REPLAY_BITRATE_MBPS} Mbps."
+            )));
+        }
+        if !(MIN_RECORD_BITRATE_MBPS..=MAX_RECORD_BITRATE_MBPS)
+            .contains(&self.recording.bitrate_mbps)
+        {
+            return Err(FrameVaultError::InvalidSettings(format!(
+                "Recording bitrate must be between {MIN_RECORD_BITRATE_MBPS} and {MAX_RECORD_BITRATE_MBPS} Mbps."
+            )));
+        }
+        validate_dimensions(
+            self.replay.custom_width,
+            self.replay.custom_height,
+            "Replay",
+        )?;
+        validate_dimensions(
+            self.recording.custom_width,
+            self.recording.custom_height,
+            "Recording",
+        )?;
+        if !(MIN_FPS..=MAX_FPS).contains(&self.replay.custom_fps) {
+            return Err(FrameVaultError::InvalidSettings(format!(
+                "Replay custom FPS must be between {MIN_FPS} and {MAX_FPS}."
+            )));
+        }
+        if !(MIN_FPS..=MAX_FPS).contains(&self.recording.custom_fps) {
+            return Err(FrameVaultError::InvalidSettings(format!(
+                "Recording custom FPS must be between {MIN_FPS} and {MAX_FPS}."
+            )));
+        }
+        if !matches!(self.replay.audio_bitrate_kbps, 96 | 128 | 160 | 192) {
+            return Err(FrameVaultError::InvalidSettings(
+                "Replay audio bitrate must be 96, 128, 160, or 192 kbps.".into(),
+            ));
+        }
+        if self.recording.save_path.trim().is_empty() {
+            return Err(FrameVaultError::InvalidSettings(
+                "Recording save location cannot be empty.".into(),
+            ));
+        }
+        if self.general.screenshot_path.trim().is_empty() {
+            return Err(FrameVaultError::InvalidSettings(
+                "Screenshot save location cannot be empty.".into(),
+            ));
+        }
+        if self.audio.system_volume > 100 || self.audio.mic_volume > 100 {
+            return Err(FrameVaultError::InvalidSettings(
+                "Audio volume must be between 0 and 100%.".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn sanitized(mut self) -> Self {
+        self.replay.duration_sec = self.replay.duration_sec.clamp(30, 1800);
+        self.replay.bitrate_mbps = self
+            .replay
+            .bitrate_mbps
+            .clamp(MIN_REPLAY_BITRATE_MBPS, MAX_REPLAY_BITRATE_MBPS);
+        self.recording.bitrate_mbps = self
+            .recording
+            .bitrate_mbps
+            .clamp(MIN_RECORD_BITRATE_MBPS, MAX_RECORD_BITRATE_MBPS);
+        self.replay.custom_width = self
+            .replay
+            .custom_width
+            .clamp(MIN_CUSTOM_DIM, MAX_CUSTOM_WIDTH)
+            & !1;
+        self.replay.custom_height = self
+            .replay
+            .custom_height
+            .clamp(MIN_CUSTOM_DIM, MAX_CUSTOM_HEIGHT)
+            & !1;
+        self.recording.custom_width = self
+            .recording
+            .custom_width
+            .clamp(MIN_CUSTOM_DIM, MAX_CUSTOM_WIDTH)
+            & !1;
+        self.recording.custom_height = self
+            .recording
+            .custom_height
+            .clamp(MIN_CUSTOM_DIM, MAX_CUSTOM_HEIGHT)
+            & !1;
+        self.replay.custom_fps = self.replay.custom_fps.clamp(MIN_FPS, MAX_FPS);
+        self.recording.custom_fps = self.recording.custom_fps.clamp(MIN_FPS, MAX_FPS);
+        self.audio.system_volume = self.audio.system_volume.min(100);
+        self.audio.mic_volume = self.audio.mic_volume.min(100);
+        if !matches!(self.replay.audio_bitrate_kbps, 96 | 128 | 160 | 192) {
+            self.replay.audio_bitrate_kbps = 192;
+        }
+        if !matches!(self.recording.audio_bitrate_kbps, 96 | 128 | 160 | 192) {
+            self.recording.audio_bitrate_kbps = 192;
+        }
+        if self.recording.save_path.trim().is_empty() {
+            self.recording.save_path = default_videos_dir().to_string_lossy().to_string();
+        }
+        if self.general.screenshot_path.trim().is_empty() {
+            self.general.screenshot_path = default_pictures_dir().to_string_lossy().to_string();
+        }
+        self
+    }
+
+    pub fn load() -> Self {
+        let path = settings_file_path();
+        if let Ok(text) = fs::read_to_string(&path) {
+            if let Ok(parsed) = serde_json::from_str::<AppSettings>(&text) {
+                return parsed.sanitized();
+            }
+        }
+        Self::default()
+    }
+
+    pub fn load_from(path: &Path) -> Result<Self> {
+        let text = fs::read_to_string(path)?;
+        let parsed: AppSettings = serde_json::from_str(&text)?;
+        Ok(parsed.sanitized())
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let path = settings_file_path();
+        self.save_to(&path)
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<()> {
+        self.validate()?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        let data = serde_json::to_string_pretty(self)?;
+        fs::write(&tmp, data)?;
+        if path.exists() {
+            let _ = fs::remove_file(path);
+        }
+        fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    pub fn estimated_replay_disk_mb(&self) -> u64 {
+        let video_mb =
+            (u64::from(self.replay.bitrate_mbps) * u64::from(self.replay.duration_sec)) / 8;
+        let audio_tracks =
+            u64::from(self.replay.include_system_audio) + u64::from(self.replay.include_microphone);
+        let audio_mb = (audio_tracks
+            * u64::from(self.replay.audio_bitrate_kbps)
+            * u64::from(self.replay.duration_sec))
+            / 8000;
+        video_mb + audio_mb
+    }
+
+    pub fn estimated_recording_mb_per_min(&self) -> u64 {
+        let video_mb = (u64::from(self.recording.bitrate_mbps) * 60) / 8;
+        let audio_tracks = u64::from(self.recording.include_system_audio)
+            + u64::from(self.recording.include_microphone);
+        let audio_mb = (audio_tracks * u64::from(self.recording.audio_bitrate_kbps) * 60) / 8000;
+        video_mb + audio_mb
+    }
+}
+
+fn validate_dimensions(w: u32, h: u32, label: &str) -> Result<()> {
+    if !(MIN_CUSTOM_DIM..=MAX_CUSTOM_WIDTH).contains(&w)
+        || !(MIN_CUSTOM_DIM..=MAX_CUSTOM_HEIGHT).contains(&h)
+    {
+        return Err(FrameVaultError::InvalidSettings(format!(
+            "{label} custom resolution must be between {MIN_CUSTOM_DIM}x{MIN_CUSTOM_DIM} and {MAX_CUSTOM_WIDTH}x{MAX_CUSTOM_HEIGHT}."
+        )));
+    }
+    Ok(())
+}
+
+pub fn settings_file_path() -> PathBuf {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("FrameVault").join("settings.json")
+}
+
+pub fn replay_buffer_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("FrameVault").join("replay_buffer")
+}
+
+pub fn default_videos_dir() -> PathBuf {
+    let profile = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    profile.join("Videos").join("FrameVault")
+}
+
+pub fn default_pictures_dir() -> PathBuf {
+    let profile = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    profile.join("Pictures").join("FrameVault")
+}
+
+pub fn format_duration_short(sec: u32) -> String {
+    if sec < 60 {
+        format!("{sec}s")
+    } else {
+        let m = sec / 60;
+        let s = sec % 60;
+        if s == 0 {
+            format!("{m}m")
+        } else {
+            format!("{m}m {s:02}s")
+        }
+    }
+}
+
+pub fn format_duration_hms(sec: u64) -> String {
+    let h = sec / 3600;
+    let m = (sec % 3600) / 60;
+    let s = sec % 60;
+    if h > 0 {
+        format!("{h:02}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_settings_are_valid() {
+        let s = AppSettings::default();
+        assert!(s.validate().is_ok());
+    }
+
+    #[test]
+    fn validation_rejects_bad_bitrate_and_duration() {
+        let mut s = AppSettings::default();
+        s.replay.duration_sec = 5;
+        assert!(s.validate().is_err());
+
+        s.replay.duration_sec = 300;
+        s.replay.bitrate_mbps = 500;
+        assert!(s.validate().is_err());
+
+        s.replay.bitrate_mbps = 50;
+        s.recording.custom_width = 100;
+        assert!(s.validate().is_err());
+    }
+
+    #[test]
+    fn resolution_ensures_even_dimensions() {
+        assert_eq!(
+            ResolutionPreset::Custom.resolve(2560, 1440, 1921, 1081),
+            (1920, 1080)
+        );
+        assert_eq!(
+            ResolutionPreset::P1080.resolve(2560, 1440, 0, 0),
+            (1920, 1080)
+        );
+        assert_eq!(
+            ResolutionPreset::Native.resolve(2560, 1440, 0, 0),
+            (2560, 1440)
+        );
+    }
+
+    #[test]
+    fn settings_round_trip_file() {
+        let dir = std::env::temp_dir().join("framevault_settings_test");
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("settings.json");
+        let mut s = AppSettings::default();
+        s.replay.duration_sec = 120;
+        s.replay.codec = VideoCodec::Av1;
+        s.recording.format = ContainerFormat::Mkv;
+        s.save_to(&path).unwrap();
+        let loaded = AppSettings::load_from(&path).unwrap();
+        assert_eq!(loaded.replay.duration_sec, 120);
+        assert_eq!(loaded.replay.codec, VideoCodec::Av1);
+        assert_eq!(loaded.recording.format, ContainerFormat::Mkv);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
