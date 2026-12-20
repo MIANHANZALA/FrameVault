@@ -18,6 +18,7 @@ path = "src/bin/framevault_setup.rs"
 [features]
 default = []
 console = []
+embed-exe = []
 
 [dependencies]
 crossbeam-channel = "0.5"

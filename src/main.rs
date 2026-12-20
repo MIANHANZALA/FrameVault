@@ -23,13 +23,21 @@ use std::time::{Duration, Instant};
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
+    if args.iter().any(|a| a == "--diagnose") {
+        attach_parent_console();
+        run_diagnose();
+        return;
+    }
+
     if args.iter().any(|a| a == "--self-test") {
+        attach_parent_console();
         init_console_tracing();
         run_self_test();
         return;
     }
 
     if args.iter().any(|a| a == "--benchmark") {
+        attach_parent_console();
         init_console_tracing();
         run_benchmark();
         return;
@@ -51,6 +59,120 @@ fn init_console_tracing() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("framevault=info")
         .try_init();
+}
+
+#[cfg(windows)]
+fn attach_parent_console() {
+    extern "system" {
+        fn AttachConsole(dwProcessId: u32) -> i32;
+    }
+    const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+#[cfg(not(windows))]
+fn attach_parent_console() {}
+
+fn query_nvidia_driver_version() -> String {
+    let out = std::process::Command::new("nvidia-smi")
+        .args(["--query-gpu=driver_version", "--format=csv,noheader"])
+        .output();
+    if let Ok(o) = out {
+        if o.status.success() {
+            let s = String::from_utf8_lossy(&o.stdout);
+            if let Some(line) = s.lines().next() {
+                let t = line.trim();
+                if !t.is_empty() {
+                    return t.to_string();
+                }
+            }
+        }
+    }
+    "Unknown (nvidia-smi unavailable)".to_string()
+}
+
+fn run_diagnose() {
+    println!("=== FRAMEVAULT HARDWARE DIAGNOSTICS (v1.0.0) ===");
+    let driver = query_nvidia_driver_version();
+
+    let (status_str, gpu_line, api_line, h264, hevc, av1, vram_mb) =
+        match encoder::detect_capabilities() {
+            Ok(c) => (
+                "SUPPORTED",
+                c.adapter_name.clone(),
+                format!("v{}", c.api_version_string()),
+                c.supports_h264,
+                c.supports_hevc,
+                c.supports_av1,
+                c.vram_mb,
+            ),
+            Err(e) => (
+                "UNSUPPORTED",
+                format!("Unavailable ({e})"),
+                "N/A".to_string(),
+                false,
+                false,
+                false,
+                0,
+            ),
+        };
+
+    println!("Compatibility Status : {status_str}");
+    println!("NVIDIA GPU Model     : {gpu_line}");
+    if vram_mb > 0 {
+        println!("Dedicated VRAM       : {vram_mb} MB");
+    }
+    println!("NVIDIA Driver        : {driver}");
+    println!("NVENC API            : {api_line}");
+    println!("Codec H.264          : {}", if h264 { "Yes" } else { "No" });
+    println!("Codec HEVC (H.265)   : {}", if hevc { "Yes" } else { "No" });
+    println!("Codec AV1            : {}", if av1 { "Yes" } else { "No" });
+
+    let mut optimus = false;
+    println!("\nDisplays:");
+    match capture::enumerate_displays() {
+        Ok(displays) => {
+            for d in &displays {
+                if !d.is_nvidia_owned {
+                    optimus = true;
+                }
+                println!(
+                    "  - {} | {}x{} @ {} Hz | adapter='{}' | nvidia_owned={}",
+                    d.device_name,
+                    d.width,
+                    d.height,
+                    d.refresh_hz,
+                    d.adapter_name,
+                    d.is_nvidia_owned
+                );
+            }
+        }
+        Err(e) => println!("  [ERR] Failed to enumerate displays: {e}"),
+    }
+
+    let outs = audio::enumerate_output_devices();
+    let ins = audio::enumerate_input_devices();
+    println!(
+        "\nAudio Devices: {} output(s), {} input(s)",
+        outs.len(),
+        ins.len()
+    );
+
+    println!("\n--- Copy & paste to submit hardware report ---");
+    println!(
+        "| `{gpu_line}` | `{driver}` | `{api_line}` | `{}` | `{}` | `{}` | `{}` | `{status_str}` |",
+        if h264 { "Yes" } else { "No" },
+        if hevc { "Yes" } else { "No" },
+        if av1 { "Yes" } else { "No" },
+        if optimus {
+            "Optimus Hybrid"
+        } else {
+            "Direct dGPU"
+        }
+    );
+    println!("=== DIAGNOSTICS COMPLETE ===");
 }
 
 fn run_self_test() {

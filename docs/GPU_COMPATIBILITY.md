@@ -48,3 +48,16 @@ FrameVault dynamically loads `nvEncodeAPI64.dll` at runtime and negotiates the m
 - **Verified:** `\\.\DISPLAY1` (`2560×1600 @ 240 Hz`) owned by `Intel(R) UHD Graphics` (`0x8086`), encoded on `NVIDIA GeForce RTX 4070 Laptop GPU` (`0x10DE`).
 - **Behavior:** FrameVault enumerates each display's **actual owning DXGI adapter** (never assuming the NVIDIA GPU owns the monitor), captures from that adapter, and bridges frames to the NVIDIA device for NVENC encoding.
 - When the display is wired directly to the NVIDIA GPU (`nvidia_owned = true`, e.g., MUX switch / external DP/HDMI port), FrameVault uses the direct GPU-side `CopyResource` path with zero CPU frame copies.
+
+---
+
+## Submitting Hardware Test Results
+
+Help expand the **Hardware-Verified** list by running FrameVault's built-in diagnostic command:
+
+```powershell
+.\FrameVault.exe --diagnose
+```
+
+It prints your NVIDIA GPU model, driver version, negotiated NVENC API version, independent `H.264` / `HEVC` / `AV1` support, display/Optimus topology, and a ready-to-paste Markdown table row. Open a GitHub Issue with the title `Hardware Report: <Your GPU Model>` and paste the output (and optionally results from `.\FrameVault.exe --self-test`).
+

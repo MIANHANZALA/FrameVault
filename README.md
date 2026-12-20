@@ -12,6 +12,29 @@ No WebView2. No Electron. No accounts. No cloud. No telemetry. No software encod
 
 See [docs/GPU_COMPATIBILITY.md](docs/GPU_COMPATIBILITY.md) for the full NVIDIA GPU architecture matrix (Hardware-Verified, Expected, and Unsupported) and Optimus hybrid-GPU details.
 
+## Download & Installation
+
+Download the latest release from **GitHub Releases**:
+
+- **Recommended:** `FrameVault-Setup-1.0.0.exe` — standalone Windows x64 installer. Installs to `%LOCALAPPDATA%\Programs\FrameVault`, creates Start Menu & Desktop shortcuts (including OneDrive-redirected Desktops), registers Add/Remove Programs uninstall, and **preserves** user settings and recordings on uninstall.
+- **Portable:** `FrameVault-Portable-1.0.0.zip` — extract anywhere and run `FrameVault.exe`.
+- **Integrity:** Verify downloads against `SHA256SUMS.txt`:
+  ```powershell
+  Get-FileHash -Algorithm SHA256 .\FrameVault-Setup-1.0.0.exe
+  ```
+
+### Hardware Diagnostics
+Check your GPU, driver, NVENC API version, supported codecs, and Optimus topology:
+```powershell
+.\FrameVault.exe --diagnose
+```
+See [docs/GPU_COMPATIBILITY.md](docs/GPU_COMPATIBILITY.md#submitting-hardware-test-results) to submit your hardware report.
+
+### Troubleshooting
+- **NVENC Unavailable:** Ensure you have an NVIDIA GPU with NVENC hardware (GTX 900/10/16 or RTX 20/30/40/50; GT 1030 and MX series lack NVENC) and driver `522.25+` (`nvEncodeAPI64.dll`).
+- **Hybrid Laptops (Optimus):** FrameVault automatically detects the iGPU presenting your display and bridges frames to the NVIDIA GPU for NVENC encoding.
+- **Uninstall:** Use Windows *Settings → Apps → FrameVault* or run `FrameVault-Setup-1.0.0.exe /U`. Your settings (`%APPDATA%\FrameVault`) and recordings are preserved.
+
 ## Features
 
 - **Instant Replay**: Disk-backed segmented rolling buffer (30s, 1m, 2m, 3m, 5m, 10m, 15m, 30m) with bounded RAM regardless of duration. Saves cleanly from the nearest IDR keyframe without interrupting capture.
