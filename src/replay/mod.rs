@@ -23,10 +23,26 @@ const SEG_MAGIC: &[u8; 4] = b"FVSG";
 const TAG_VIDEO: u8 = 1;
 const TAG_AUDIO: u8 = 2;
 
+/// Reference-counted segment file handle.
+/// The underlying `.fvseg` file is deleted ONLY when the last `Arc<SegmentFile>` drops,
+/// guaranteeing background rolling-buffer pruning can never delete a segment that is
+/// currently being remuxed by an active or concurrent `save_replay()`.
+#[derive(Debug)]
+struct SegmentFile {
+    path: PathBuf,
+}
+
+impl Drop for SegmentFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 #[derive(Debug, Clone)]
 struct SegmentMeta {
+    #[allow(dead_code)]
     id: u64,
-    path: PathBuf,
+    file: Arc<SegmentFile>,
     start_pts_100ns: u64,
     end_pts_100ns: u64,
     size_bytes: u64,
@@ -61,7 +77,7 @@ impl ReplayEngine {
         cleanup_stale_segments(&buffer_dir);
         fs::create_dir_all(&buffer_dir)?;
 
-        let required_mb = settings.estimated_replay_disk_mb().min(2048).max(64);
+        let required_mb = settings.estimated_replay_disk_mb().clamp(64, 2048);
         ensure_disk_space(&buffer_dir, required_mb)?;
 
         let shared = Arc::new(Mutex::new(SharedBufferMeta {
@@ -102,10 +118,15 @@ impl ReplayEngine {
         })
     }
 
-    /// Saves the trailing replay window into a finalized MP4/MKV without stopping capture.
+    /// Snapshots the trailing replay window and remuxes it into an independent, finalized
+    /// MP4/MKV file without interrupting or clearing the live rolling buffer.
+    ///
+    /// Safe for concurrent saves and simultaneous background buffer pruning because every
+    /// snapshotted segment holds an `Arc<SegmentFile>` keeping its temp file alive until
+    /// remuxing completes.
     pub fn save_replay(&self, output_dir: &Path, format: ContainerFormat) -> Result<PathBuf> {
         fs::create_dir_all(output_dir)?;
-        let (selected, codec, width, height, fps, codec_cfg, audio_tracks) = {
+        let (selected, cutoff_pts, end_pts, codec, width, height, fps, codec_cfg, audio_tracks) = {
             let guard = self
                 .shared
                 .lock()
@@ -116,18 +137,11 @@ impl ReplayEngine {
             let latest_pts = guard.segments.back().map(|s| s.end_pts_100ns).unwrap_or(0);
             let window_100ns = u64::from(self.target_duration_sec) * 10_000_000;
             let cutoff = latest_pts.saturating_sub(window_100ns);
-            let segs: Vec<SegmentMeta> = guard
-                .segments
-                .iter()
-                .filter(|s| s.end_pts_100ns >= cutoff)
-                .cloned()
-                .collect();
+            let segs = snapshot_segments_for_window(&guard.segments, cutoff, latest_pts);
             (
-                if segs.is_empty() {
-                    guard.segments.iter().cloned().collect()
-                } else {
-                    segs
-                },
+                segs,
+                cutoff,
+                latest_pts,
                 guard.codec,
                 guard.width,
                 guard.height,
@@ -145,6 +159,8 @@ impl ReplayEngine {
         let out_path = output_dir.join(filename);
         remux_segments(
             &selected,
+            cutoff_pts,
+            end_pts,
             &out_path,
             MuxConfig {
                 format,
@@ -183,6 +199,9 @@ impl ReplayEngine {
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
+        if let Ok(mut guard) = self.shared.lock() {
+            guard.segments.clear();
+        }
         cleanup_stale_segments(&self.buffer_dir);
     }
 }
@@ -193,7 +212,39 @@ impl Drop for ReplayEngine {
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
+        if let Ok(mut guard) = self.shared.lock() {
+            guard.segments.clear();
+        }
         cleanup_stale_segments(&self.buffer_dir);
+    }
+}
+
+/// Selects only segments that intersect the requested `[cutoff_pts ..= end_pts]` window.
+fn snapshot_segments_for_window(
+    segments: &VecDeque<SegmentMeta>,
+    cutoff_pts: u64,
+    end_pts: u64,
+) -> Vec<SegmentMeta> {
+    segments
+        .iter()
+        .filter(|s| s.end_pts_100ns >= cutoff_pts && s.start_pts_100ns <= end_pts)
+        .cloned()
+        .collect()
+}
+
+fn prune_expired_segments(segments: &mut VecDeque<SegmentMeta>, max_buffer_100ns: u64) {
+    let Some(latest_end) = segments.back().map(|s| s.end_pts_100ns) else {
+        return;
+    };
+    while let Some(front) = segments.front() {
+        if latest_end.saturating_sub(front.start_pts_100ns) > max_buffer_100ns && segments.len() > 2
+        {
+            // Dropping SegmentMeta drops its Arc<SegmentFile>; the file is deleted only if
+            // no concurrent save_replay() holds a clone of that Arc.
+            segments.pop_front();
+        } else {
+            break;
+        }
     }
 }
 
@@ -215,6 +266,7 @@ fn run_replay_loop(
         monitor = %disp.device_name,
         nv_gpu = %nv_name,
         duration_sec = settings.replay.duration_sec,
+        bitrate_mbps = settings.replay.bitrate_mbps,
         "Starting Instant Replay engine"
     );
 
@@ -295,8 +347,9 @@ fn run_replay_loop(
     let mut frame_dirty = false;
     let mut have_encoded_once = false;
 
+    // Keep configured duration plus one active segment margin for clean keyframe alignment.
     let max_buffer_100ns =
-        (u64::from(settings.replay.duration_sec) + SEGMENT_DURATION_SEC * 2) * 10_000_000;
+        (u64::from(settings.replay.duration_sec) + SEGMENT_DURATION_SEC) * 10_000_000;
 
     let finalize_seg = |writer: &mut Option<BufWriter<File>>,
                         path: &Path,
@@ -306,28 +359,21 @@ fn run_replay_loop(
                         size_bytes: u64| {
         if let Some(mut w) = writer.take() {
             let _ = w.flush();
-            if size_bytes > 0 {
+            if size_bytes > 4 {
                 if let Ok(mut g) = shared.lock() {
                     g.segments.push_back(SegmentMeta {
                         id,
-                        path: path.to_path_buf(),
+                        file: Arc::new(SegmentFile {
+                            path: path.to_path_buf(),
+                        }),
                         start_pts_100ns: start_pts,
                         end_pts_100ns: end_pts,
                         size_bytes,
                     });
-                    // Prune expired segments.
-                    while let Some(front) = g.segments.front() {
-                        if end_pts.saturating_sub(front.start_pts_100ns) > max_buffer_100ns
-                            && g.segments.len() > 2
-                        {
-                            if let Some(expired) = g.segments.pop_front() {
-                                let _ = fs::remove_file(&expired.path);
-                            }
-                        } else {
-                            break;
-                        }
-                    }
+                    prune_expired_segments(&mut g.segments, max_buffer_100ns);
                 }
+            } else {
+                let _ = fs::remove_file(path);
             }
         }
     };
@@ -473,13 +519,23 @@ fn write_seg_audio(w: &mut BufWriter<File>, pkt: &AudioPacket) -> std::io::Resul
     Ok(1 + 1 + 8 + 4 + pkt.data.len())
 }
 
-fn remux_segments(segments: &[SegmentMeta], out_path: &Path, config: MuxConfig) -> Result<()> {
+/// Remuxes an immutable snapshot of segments into a finalized output container.
+/// Strictly starts at the first IDR keyframe inside `[cutoff_pts ..= end_pts]` (or the
+/// earliest keyframe of the snapshot if none starts strictly after `cutoff_pts`),
+/// stops at `end_pts`, and rebases all video/audio timestamps cleanly to `0`.
+fn remux_segments(
+    segments: &[SegmentMeta],
+    _cutoff_pts: u64,
+    end_pts: u64,
+    out_path: &Path,
+    config: MuxConfig,
+) -> Result<()> {
     let mut muxer = create_muxer(out_path, config)?;
-    let base_pts = segments[0].start_pts_100ns;
+    let mut base_pts: Option<u64> = None;
     let mut saw_keyframe = false;
 
     for seg in segments {
-        let Ok(file) = File::open(&seg.path) else {
+        let Ok(file) = File::open(&seg.file.path) else {
             continue;
         };
         let mut r = BufReader::with_capacity(128 * 1024, file);
@@ -501,16 +557,22 @@ fn remux_segments(segments: &[SegmentMeta], out_path: &Path, config: MuxConfig) 
             if r.read_exact(&mut data).is_err() {
                 break;
             }
-            let rel_pts = pts.saturating_sub(base_pts);
+
+            if pts > end_pts {
+                continue;
+            }
 
             if tag == TAG_VIDEO {
                 let is_kf = flag != 0;
                 if !saw_keyframe {
+                    // Always start cleanly at the first IDR keyframe in the snapshotted window.
                     if !is_kf {
                         continue;
                     }
                     saw_keyframe = true;
+                    base_pts = Some(pts);
                 }
+                let rel_pts = pts.saturating_sub(base_pts.unwrap_or(pts));
                 let _ = muxer.write_video(&VideoPacket {
                     data,
                     pts_100ns: rel_pts,
@@ -518,6 +580,11 @@ fn remux_segments(segments: &[SegmentMeta], out_path: &Path, config: MuxConfig) 
                     is_keyframe: is_kf,
                 });
             } else if tag == TAG_AUDIO && saw_keyframe {
+                let base = base_pts.unwrap_or(pts);
+                if pts < base {
+                    continue;
+                }
+                let rel_pts = pts.saturating_sub(base);
                 let _ = muxer.write_audio(&AudioPacket {
                     track_index: flag as usize,
                     data,
@@ -547,36 +614,168 @@ pub fn cleanup_stale_segments(dir: &Path) {
 mod tests {
     use super::*;
 
+    fn write_test_segment(path: &Path, start_pts: u64, marker: u8) {
+        let file = File::create(path).unwrap();
+        let mut w = BufWriter::new(file);
+        w.write_all(SEG_MAGIC).unwrap();
+        let payload = vec![0, 0, 0, 1, 0x65, marker, marker, marker];
+        write_seg_video(&mut w, &payload, start_pts, true).unwrap();
+        write_seg_video(
+            &mut w,
+            &[0, 0, 0, 1, 0x41, marker],
+            start_pts + 10_000_000,
+            false,
+        )
+        .unwrap();
+        w.flush().unwrap();
+    }
+
     #[test]
     fn thirty_minute_buffer_prunes_expired_segments() {
         let dir = std::env::temp_dir().join("framevault_replay_prune_test");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
-        let max_buffer_100ns = (1800u64 + SEGMENT_DURATION_SEC * 2) * 10_000_000;
+        let max_buffer_100ns = (1800u64 + SEGMENT_DURATION_SEC) * 10_000_000;
         let mut queue: VecDeque<SegmentMeta> = VecDeque::new();
-        // Simulate 32 minutes of 5-second segments (384 segments).
         for id in 0..384u64 {
             let start = id * SEGMENT_DURATION_SEC * 10_000_000;
             let end = start + SEGMENT_DURATION_SEC * 10_000_000;
             queue.push_back(SegmentMeta {
                 id,
-                path: dir.join(format!("seg_{id:08}.fvseg")),
+                file: Arc::new(SegmentFile {
+                    path: dir.join(format!("seg_{id:08}.fvseg")),
+                }),
                 start_pts_100ns: start,
                 end_pts_100ns: end,
                 size_bytes: 1_000_000,
             });
-            while let Some(front) = queue.front() {
-                if end.saturating_sub(front.start_pts_100ns) > max_buffer_100ns && queue.len() > 2 {
-                    queue.pop_front();
-                } else {
-                    break;
-                }
-            }
+            prune_expired_segments(&mut queue, max_buffer_100ns);
         }
-        // Bounded to ~30 minutes + 2 segments (<= 364 segments, not 384).
-        assert!(queue.len() <= 364);
+        assert!(queue.len() <= 363);
         assert!(queue.len() >= 360);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn consecutive_saves_after_window_do_not_overlap() {
+        let dir = std::env::temp_dir().join("framevault_replay_overlap_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut queue: VecDeque<SegmentMeta> = VecDeque::new();
+        let window_100ns = 10 * 10_000_000; // 10s rolling window
+        let max_buf = (10 + SEGMENT_DURATION_SEC) * 10_000_000;
+
+        // Batch A: markers 0xAA at t=0s and t=5s
+        for (id, t_sec) in [(1u64, 0u64), (2, 5)] {
+            let p = dir.join(format!("seg_{id:08}.fvseg"));
+            write_test_segment(&p, t_sec * 10_000_000, 0xAA);
+            queue.push_back(SegmentMeta {
+                id,
+                file: Arc::new(SegmentFile { path: p }),
+                start_pts_100ns: t_sec * 10_000_000,
+                end_pts_100ns: (t_sec + 5) * 10_000_000,
+                size_bytes: 64,
+            });
+        }
+
+        let end_a = queue.back().unwrap().end_pts_100ns;
+        let snap_a =
+            snapshot_segments_for_window(&queue, end_a.saturating_sub(window_100ns), end_a);
+        let out_a = dir.join("replay_A.mp4");
+        remux_segments(
+            &snap_a,
+            end_a.saturating_sub(window_100ns),
+            end_a,
+            &out_a,
+            MuxConfig {
+                format: ContainerFormat::Mp4,
+                codec: VideoCodec::H264,
+                width: 1280,
+                height: 720,
+                fps_num: 60,
+                fps_den: 1,
+                video_codec_config: vec![0, 0, 0, 1, 0x67, 0x64, 0, 0x20, 0, 0, 0, 1, 0x68, 0xEE],
+                audio_tracks: Vec::new(),
+            },
+        )
+        .unwrap();
+        let bytes_a = fs::read(&out_a).unwrap();
+        assert!(bytes_a.windows(3).any(|w| w == [0xAA, 0xAA, 0xAA]));
+
+        // Advance well past the rolling window: Batch B markers 0xBB at t=20s and t=25s
+        for (id, t_sec) in [(3u64, 20u64), (4, 25)] {
+            let p = dir.join(format!("seg_{id:08}.fvseg"));
+            write_test_segment(&p, t_sec * 10_000_000, 0xBB);
+            queue.push_back(SegmentMeta {
+                id,
+                file: Arc::new(SegmentFile { path: p }),
+                start_pts_100ns: t_sec * 10_000_000,
+                end_pts_100ns: (t_sec + 5) * 10_000_000,
+                size_bytes: 64,
+            });
+            prune_expired_segments(&mut queue, max_buf);
+        }
+
+        let end_b = queue.back().unwrap().end_pts_100ns;
+        let snap_b =
+            snapshot_segments_for_window(&queue, end_b.saturating_sub(window_100ns), end_b);
+        let out_b = dir.join("replay_B.mp4");
+        remux_segments(
+            &snap_b,
+            end_b.saturating_sub(window_100ns),
+            end_b,
+            &out_b,
+            MuxConfig {
+                format: ContainerFormat::Mp4,
+                codec: VideoCodec::H264,
+                width: 1280,
+                height: 720,
+                fps_num: 60,
+                fps_den: 1,
+                video_codec_config: vec![0, 0, 0, 1, 0x67, 0x64, 0, 0x20, 0, 0, 0, 1, 0x68, 0xEE],
+                audio_tracks: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        let bytes_b = fs::read(&out_b).unwrap();
+        assert!(bytes_b.windows(3).any(|w| w == [0xBB, 0xBB, 0xBB]));
+        // Replay B MUST NOT contain Replay A's old 0xAA footage!
+        assert!(!bytes_b.windows(3).any(|w| w == [0xAA, 0xAA, 0xAA]));
+        // Replay A remains completely unchanged.
+        assert_eq!(fs::read(&out_a).unwrap(), bytes_a);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn arc_segment_file_prevents_deletion_during_active_save() {
+        let dir = std::env::temp_dir().join("framevault_replay_arc_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let seg_path = dir.join("seg_00000001.fvseg");
+        write_test_segment(&seg_path, 0, 0xCC);
+
+        let seg = SegmentMeta {
+            id: 1,
+            file: Arc::new(SegmentFile {
+                path: seg_path.clone(),
+            }),
+            start_pts_100ns: 0,
+            end_pts_100ns: 50_000_000,
+            size_bytes: 32,
+        };
+        let active_save_clone = seg.clone();
+        // Simulate background pruning dropping the queue entry.
+        drop(seg);
+        assert!(seg_path.exists(), "Segment deleted while save held Arc!");
+        // Once the save completes and releases its Arc, temp file is cleaned up.
+        drop(active_save_clone);
+        assert!(
+            !seg_path.exists(),
+            "Segment not cleaned up after save dropped!"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

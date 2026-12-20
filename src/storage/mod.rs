@@ -268,13 +268,16 @@ pub fn build_av1c_record(seq_header_obu: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Generates a timestamped filename like `FrameVault_Rec_2026-12-20_18-45-01.mp4`.
+/// Generates a unique timestamped filename like `FrameVault_Replay_2026-12-20_18-45-01_123.mp4`.
 pub fn generate_capture_filename(prefix: &str, ext: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
     use windows::Win32::System::SystemInformation::GetLocalTime;
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     let st = unsafe { GetLocalTime() };
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed) % 1000;
     format!(
-        "{prefix}_{:04}-{:02}-{:02}_{:02}-{:02}-{:02}.{ext}",
-        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+        "{prefix}_{:04}-{:02}-{:02}_{:02}-{:02}-{:02}_{:03}_{seq:03}.{ext}",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds
     )
 }
 

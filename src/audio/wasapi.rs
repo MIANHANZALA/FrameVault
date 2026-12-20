@@ -4,13 +4,13 @@ use crate::performance::QpcClock;
 use crate::storage::AudioPacket;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
-use tracing::{debug, warn};
+use std::time::{Duration, Instant};
+use tracing::{debug, info, warn};
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
-    eCapture, eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator,
-    MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
+    eCapture, eConsole, eMultimedia, eRender, IAudioCaptureClient, IAudioClient, IMMDevice,
+    IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
     AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK, DEVICE_STATE_ACTIVE,
     WAVEFORMATEX, WAVE_FORMAT_PCM,
 };
@@ -23,6 +23,9 @@ use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
 const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003;
+/// Exact 1024-frame stereo 16-bit PCM chunk size required by AAC-LC (1024 * 2ch * 2bytes).
+const AAC_PCM_CHUNK_BYTES: usize = 4096;
+
 /// PKEY_Device_FriendlyName
 const PKEY_DEVICE_FRIENDLY_NAME: windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY =
     windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY {
@@ -45,7 +48,8 @@ pub fn enumerate_devices(is_render: bool) -> Vec<AudioDeviceInfo> {
 
         let flow = if is_render { eRender } else { eCapture };
         let default_id = enumerator
-            .GetDefaultAudioEndpoint(flow, eConsole)
+            .GetDefaultAudioEndpoint(flow, eMultimedia)
+            .or_else(|_| enumerator.GetDefaultAudioEndpoint(flow, eConsole))
             .ok()
             .and_then(|d| get_device_id(&d));
 
@@ -111,6 +115,8 @@ pub fn run_capture_track(
     };
 
     let mut pcm_scratch: Vec<u8> = Vec::with_capacity(16_384);
+    let mut pcm_accum: Vec<u8> = Vec::with_capacity(16_384);
+    let mut accum_start_pts: Option<u64> = None;
 
     while !stop_flag.load(Ordering::Relaxed) {
         let res = capture_loop_once(
@@ -123,6 +129,8 @@ pub fn run_capture_track(
             &stop_flag,
             &packet_tx,
             &mut pcm_scratch,
+            &mut pcm_accum,
+            &mut accum_start_pts,
         );
         if stop_flag.load(Ordering::Relaxed) {
             break;
@@ -137,7 +145,7 @@ pub fn run_capture_track(
             } else {
                 controls.set_mic_peak(0.0);
             }
-            std::thread::sleep(Duration::from_millis(500));
+            std::thread::sleep(Duration::from_millis(350));
         }
     }
 
@@ -162,6 +170,8 @@ fn capture_loop_once(
     stop_flag: &Arc<AtomicBool>,
     packet_tx: &crossbeam_channel::Sender<AudioPacket>,
     pcm_scratch: &mut Vec<u8>,
+    pcm_accum: &mut Vec<u8>,
+    accum_start_pts: &mut Option<u64>,
 ) -> std::result::Result<(), String> {
     unsafe {
         let enumerator: IMMDeviceEnumerator =
@@ -169,17 +179,24 @@ fn capture_loop_once(
                 .map_err(|e| format!("MMDeviceEnumerator: {e}"))?;
 
         let flow = if is_loopback { eRender } else { eCapture };
-        let device: IMMDevice = if device_id.trim().is_empty() {
+        let use_default = device_id.trim().is_empty();
+        let device: IMMDevice = if use_default {
             enumerator
-                .GetDefaultAudioEndpoint(flow, eConsole)
+                .GetDefaultAudioEndpoint(flow, eMultimedia)
+                .or_else(|_| enumerator.GetDefaultAudioEndpoint(flow, eConsole))
                 .map_err(|e| format!("GetDefaultAudioEndpoint: {e}"))?
         } else {
             let h = HSTRING::from(device_id);
             enumerator
                 .GetDevice(&h)
+                .or_else(|_| enumerator.GetDefaultAudioEndpoint(flow, eMultimedia))
                 .or_else(|_| enumerator.GetDefaultAudioEndpoint(flow, eConsole))
                 .map_err(|e| format!("GetDevice: {e}"))?
         };
+
+        let active_id = get_device_id(&device).unwrap_or_default();
+        let active_name = get_device_name(&device).unwrap_or_else(|| "Audio Device".into());
+        info!(is_loopback, device = %active_name, "Opened WASAPI endpoint");
 
         let client: IAudioClient = device
             .Activate(CLSCTX_ALL, None)
@@ -194,55 +211,105 @@ fn capture_loop_once(
         let src_rate = mix_fmt.nSamplesPerSec.max(1);
         let block_align = mix_fmt.nBlockAlign.max(1) as usize;
 
-        let mut flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
-        if is_loopback {
-            flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
-        }
+        // Loopback capture MUST NOT require AUDCLNT_STREAMFLAGS_EVENTCALLBACK on many Windows
+        // headphone/USB drivers (Initialize fails or never signals events). Use a lightweight
+        // 10 ms drain loop for loopback; prefer event callback for microphone with fallback.
+        let buffer_duration_100ns = 1_000_000i64; // 100 ms shared-mode buffer
+        let mut use_event = !is_loopback;
+        let init_flags = if is_loopback {
+            AUDCLNT_STREAMFLAGS_LOOPBACK
+        } else {
+            AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+        };
 
-        // 40 ms shared-mode buffer; event-driven so idle CPU stays near zero.
-        let buffer_duration_100ns = 400_000i64;
-        client
-            .Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                flags,
-                buffer_duration_100ns,
-                0,
-                mix_fmt_ptr,
-                None,
-            )
-            .map_err(|e| {
+        if let Err(e) = client.Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            init_flags,
+            buffer_duration_100ns,
+            0,
+            mix_fmt_ptr,
+            None,
+        ) {
+            if !is_loopback {
+                // Retry microphone without event callback if the driver rejected it.
+                use_event = false;
+                client
+                    .Initialize(
+                        AUDCLNT_SHAREMODE_SHARED,
+                        0,
+                        buffer_duration_100ns,
+                        0,
+                        mix_fmt_ptr,
+                        None,
+                    )
+                    .map_err(|e2| {
+                        CoTaskMemFree(Some(mix_fmt_ptr as *const _));
+                        format!("IAudioClient::Initialize fallback failed: {e2}")
+                    })?;
+            } else {
                 CoTaskMemFree(Some(mix_fmt_ptr as *const _));
-                format!("IAudioClient::Initialize: {e}")
-            })?;
+                return Err(format!("IAudioClient::Initialize loopback failed: {e}"));
+            }
+        }
         CoTaskMemFree(Some(mix_fmt_ptr as *const _));
 
-        let event = CreateEventW(None, false, false, PCWSTR::null())
-            .map_err(|e| format!("CreateEventW: {e}"))?;
-        if let Err(e) = client.SetEventHandle(event) {
-            let _ = CloseHandle(event);
-            return Err(format!("SetEventHandle: {e}"));
-        }
+        let event = if use_event {
+            let ev = CreateEventW(None, false, false, PCWSTR::null())
+                .map_err(|e| format!("CreateEventW: {e}"))?;
+            if let Err(e) = client.SetEventHandle(ev) {
+                let _ = CloseHandle(ev);
+                return Err(format!("SetEventHandle: {e}"));
+            }
+            Some(ev)
+        } else {
+            None
+        };
 
         let capture: IAudioCaptureClient = match client.GetService() {
             Ok(c) => c,
             Err(e) => {
-                let _ = CloseHandle(event);
+                if let Some(ev) = event {
+                    let _ = CloseHandle(ev);
+                }
                 return Err(format!("GetService IAudioCaptureClient: {e}"));
             }
         };
 
         if let Err(e) = client.Start() {
-            let _ = CloseHandle(event);
+            if let Some(ev) = event {
+                let _ = CloseHandle(ev);
+            }
             return Err(format!("IAudioClient::Start: {e}"));
         }
 
+        let mut last_default_check = Instant::now();
         let loop_res = (|| -> std::result::Result<(), String> {
             while !stop_flag.load(Ordering::Relaxed) {
-                let wait = WaitForSingleObject(event, 100);
-                if wait != WAIT_OBJECT_0 {
-                    continue;
+                if let Some(ev) = event {
+                    let wait = WaitForSingleObject(ev, 25);
+                    if wait != WAIT_OBJECT_0 {
+                        continue;
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(10));
                 }
 
+                // Periodically detect headphone/default-device switches.
+                if use_default && last_default_check.elapsed() >= Duration::from_secs(2) {
+                    last_default_check = Instant::now();
+                    if let Ok(cur_dev) = enumerator
+                        .GetDefaultAudioEndpoint(flow, eMultimedia)
+                        .or_else(|_| enumerator.GetDefaultAudioEndpoint(flow, eConsole))
+                    {
+                        if let Some(cur_id) = get_device_id(&cur_dev) {
+                            if !cur_id.is_empty() && cur_id != active_id {
+                                return Err("Default audio endpoint changed".into());
+                            }
+                        }
+                    }
+                }
+
+                let mut drained_any = false;
                 loop {
                     let next_frames = capture
                         .GetNextPacketSize()
@@ -250,6 +317,7 @@ fn capture_loop_once(
                     if next_frames == 0 {
                         break;
                     }
+                    drained_any = true;
 
                     let mut data_ptr = std::ptr::null_mut();
                     let mut frames_available = 0u32;
@@ -309,18 +377,38 @@ fn capture_loop_once(
                         controls.set_mic_peak(peak);
                     }
 
-                    if let Some(enc) = encoder {
-                        if !pcm_scratch.is_empty() {
-                            if let Ok(aus) = enc.encode_pcm_i16(pcm_scratch, pts_100ns) {
-                                for (data, ts) in aus {
-                                    let _ = packet_tx.try_send(AudioPacket {
-                                        track_index,
-                                        data,
-                                        pts_100ns: ts,
-                                    });
-                                }
-                            }
+                    if !pcm_scratch.is_empty() {
+                        if accum_start_pts.is_none() {
+                            *accum_start_pts = Some(pts_100ns);
                         }
+                        pcm_accum.extend_from_slice(pcm_scratch);
+                        flush_aac_chunks(
+                            encoder,
+                            track_index,
+                            pcm_accum,
+                            accum_start_pts,
+                            packet_tx,
+                        );
+                    }
+                }
+
+                // For loopback, Windows sends NO packets when nothing is playing on the endpoint.
+                // Emit continuous silence chunks aligned to the QPC clock so MP4/MKV audio stays in sync.
+                if is_loopback && !drained_any && encoder.is_some() {
+                    if let Some(last_ts) = *accum_start_pts {
+                        let now = clock.elapsed_100ns();
+                        if now.saturating_sub(last_ts) >= 213_333 {
+                            pcm_accum.resize(pcm_accum.len() + AAC_PCM_CHUNK_BYTES, 0);
+                            flush_aac_chunks(
+                                encoder,
+                                track_index,
+                                pcm_accum,
+                                accum_start_pts,
+                                packet_tx,
+                            );
+                        }
+                    } else {
+                        *accum_start_pts = Some(clock.elapsed_100ns());
                     }
                 }
             }
@@ -328,13 +416,43 @@ fn capture_loop_once(
         })();
 
         let _ = client.Stop();
-        let _ = CloseHandle(event);
+        if let Some(ev) = event {
+            let _ = CloseHandle(ev);
+        }
         loop_res
     }
 }
 
+fn flush_aac_chunks(
+    encoder: Option<&MfAacEncoder>,
+    track_index: usize,
+    pcm_accum: &mut Vec<u8>,
+    accum_start_pts: &mut Option<u64>,
+    packet_tx: &crossbeam_channel::Sender<AudioPacket>,
+) {
+    let Some(enc) = encoder else {
+        pcm_accum.clear();
+        return;
+    };
+    while pcm_accum.len() >= AAC_PCM_CHUNK_BYTES {
+        let ts = accum_start_pts.unwrap_or(0);
+        if let Ok(aus) = enc.encode_pcm_i16(&pcm_accum[..AAC_PCM_CHUNK_BYTES], ts) {
+            for (data, out_ts) in aus {
+                let _ = packet_tx.try_send(AudioPacket {
+                    track_index,
+                    data,
+                    pts_100ns: out_ts,
+                });
+            }
+        }
+        pcm_accum.drain(..AAC_PCM_CHUNK_BYTES);
+        // 1024 samples at 48 kHz = 213,333.33 ticks (100 ns units).
+        *accum_start_pts = Some(ts + 213_333);
+    }
+}
+
 unsafe fn is_ieee_float(fmt: &WAVEFORMATEX, ptr: *const WAVEFORMATEX) -> bool {
-    if fmt.wFormatTag == WAVE_FORMAT_IEEE_FLOAT as u16 {
+    if fmt.wFormatTag == WAVE_FORMAT_IEEE_FLOAT {
         return true;
     }
     if fmt.wFormatTag == WAVE_FORMAT_PCM as u16 {
@@ -343,7 +461,6 @@ unsafe fn is_ieee_float(fmt: &WAVEFORMATEX, ptr: *const WAVEFORMATEX) -> bool {
     if fmt.wFormatTag == WAVE_FORMAT_EXTENSIBLE && fmt.cbSize >= 22 {
         let ext_subformat_ptr = (ptr as *const u8).add(std::mem::size_of::<WAVEFORMATEX>() + 6);
         let guid_bytes = std::slice::from_raw_parts(ext_subformat_ptr, 16);
-        // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT starts with 0x00000003 LE.
         return guid_bytes[0] == 0x03 && guid_bytes[1] == 0x00 && guid_bytes[2] == 0x00;
     }
     fmt.wBitsPerSample == 32
@@ -363,21 +480,15 @@ fn convert_to_48k_stereo_i16(
     if frames == 0 {
         return;
     }
-    if src.is_empty() || gain <= 0.0001 {
-        let out_frames = if src_rate == AUDIO_SAMPLE_RATE {
-            frames
-        } else {
-            ((frames as u64 * u64::from(AUDIO_SAMPLE_RATE)) / u64::from(src_rate.max(1))) as usize
-        };
-        out.resize(out_frames * 4, 0);
-        return;
-    }
-
     let out_frames = if src_rate == AUDIO_SAMPLE_RATE {
         frames
     } else {
         ((frames as u64 * u64::from(AUDIO_SAMPLE_RATE)) / u64::from(src_rate.max(1))) as usize
     };
+    if src.is_empty() || gain <= 0.0001 {
+        out.resize(out_frames * 4, 0);
+        return;
+    }
     out.reserve(out_frames * 4);
 
     let step = (frames as f64) / (out_frames.max(1) as f64);

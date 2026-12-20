@@ -1,10 +1,11 @@
+pub mod notify;
 pub mod theme;
 
 use crate::app::EngineController;
 use crate::settings::{
-    format_duration_hms, format_duration_short, validate_custom_fps, validate_custom_resolution,
-    AudioTrackMode, ContainerFormat, FpsPreset, ResolutionPreset, VideoCodec,
-    MAX_RECORD_BITRATE_MBPS, MAX_REPLAY_BITRATE_MBPS, MIN_RECORD_BITRATE_MBPS,
+    format_duration_hms, format_duration_short, validate_bitrate, validate_custom_fps,
+    validate_custom_resolution, AudioTrackMode, ContainerFormat, FpsPreset, ResolutionPreset,
+    VideoCodec, MAX_RECORD_BITRATE_MBPS, MAX_REPLAY_BITRATE_MBPS, MIN_RECORD_BITRATE_MBPS,
     MIN_REPLAY_BITRATE_MBPS, REPLAY_DURATION_PRESETS_SEC,
 };
 use crate::shortcuts::{HotkeyAction, HotkeyManager};
@@ -13,6 +14,7 @@ use crate::tray::{
     TrayIcon, TRAY_MENU_EXIT, TRAY_MENU_OPEN, TRAY_MENU_RECORD, TRAY_MENU_SAVE_REPLAY,
     TRAY_MENU_SCREENSHOT, WM_TRAY_ICON,
 };
+use notify::{show_notification, NotifyKind};
 use theme::*;
 use windows::core::{w, Interface, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -71,9 +73,11 @@ enum EditField {
     ReplayCustomW,
     ReplayCustomH,
     ReplayCustomFps,
+    ReplayBitrate,
     RecCustomW,
     RecCustomH,
     RecCustomFps,
+    RecBitrate,
 }
 
 #[derive(Debug, Clone)]
@@ -304,12 +308,73 @@ impl AppUiState {
                 self.active_edit = None;
                 self.edit_error = None;
             }
-            Action::ToggleRecording => self.engine.toggle_recording(),
-            Action::SaveReplay => self.engine.save_replay(),
-            Action::TakeScreenshot => self.engine.take_screenshot(),
+            Action::ToggleRecording => {
+                let was_rec = self.engine.is_recording();
+                self.engine.toggle_recording();
+                if self.engine.is_recording() && !was_rec {
+                    show_notification(
+                        NotifyKind::Recording,
+                        "Recording Started",
+                        "Capturing full display with NVENC.",
+                    );
+                } else if was_rec && !self.engine.is_recording() {
+                    if let Some(err) = &self.engine.last_error {
+                        show_notification(NotifyKind::Error, "Recording Failed", err.clone());
+                    } else {
+                        show_notification(
+                            NotifyKind::Success,
+                            "Recording Saved",
+                            self.engine.last_status.clone(),
+                        );
+                    }
+                } else if let Some(err) = &self.engine.last_error {
+                    show_notification(NotifyKind::Error, "Recording Failed", err.clone());
+                }
+            }
+            Action::SaveReplay => {
+                self.engine.save_replay();
+                if let Some(err) = &self.engine.last_error {
+                    show_notification(NotifyKind::Error, "Instant Replay Failed", err.clone());
+                } else {
+                    show_notification(
+                        NotifyKind::Success,
+                        "Instant Replay Saved",
+                        self.engine.last_status.clone(),
+                    );
+                }
+            }
+            Action::TakeScreenshot => {
+                self.engine.take_screenshot();
+                if let Some(err) = &self.engine.last_error {
+                    show_notification(NotifyKind::Error, "Screenshot Failed", err.clone());
+                } else {
+                    show_notification(
+                        NotifyKind::Success,
+                        "Screenshot Captured",
+                        self.engine.last_status.clone(),
+                    );
+                }
+            }
             Action::ToggleReplayEnabled => {
                 let next = !self.engine.settings.replay.enabled;
                 self.engine.set_replay_enabled(next);
+                show_notification(
+                    if next {
+                        NotifyKind::Success
+                    } else {
+                        NotifyKind::Info
+                    },
+                    if next {
+                        "Instant Replay Enabled"
+                    } else {
+                        "Instant Replay Disabled"
+                    },
+                    if next {
+                        "Rolling NVENC buffer is active."
+                    } else {
+                        "Rolling replay buffer paused."
+                    },
+                );
             }
             Action::CycleDisplay => {
                 if self.engine.displays.len() > 1 {
@@ -1661,34 +1726,43 @@ impl AppUiState {
             cy = self.draw_custom_fps_row(rt, x, cy, w, true);
         }
 
-        // Bitrate
-        let rep_br = self.engine.settings.replay.bitrate_mbps;
+        // Bitrate (editable numeric input + -/+ buttons, 4–150 Mbps)
         cy = self.draw_setting_row(
             rt,
             x,
             cy,
             w,
             "Bitrate (Mbps)",
-            "NVENC CBR bitrate (5–150 Mbps)",
+            "Editable NVENC CBR bitrate (4–150 Mbps)",
             |ui, rt, r| {
                 ui.draw_btn(
                     rt,
                     rect(
-                        r.right - 160.0,
+                        r.right - 190.0,
                         r.top + 13.0,
-                        r.right - 128.0,
+                        r.right - 158.0,
                         r.bottom - 13.0,
                     ),
                     "-",
                     false,
-                    Action::AdjustReplayBitrate(-5),
+                    Action::AdjustReplayBitrate(-1),
+                );
+                ui.draw_input_box(
+                    rt,
+                    rect(
+                        r.right - 152.0,
+                        r.top + 13.0,
+                        r.right - 84.0,
+                        r.bottom - 13.0,
+                    ),
+                    EditField::ReplayBitrate,
                 );
                 draw_text(
                     rt,
-                    &ui.fmt_mono,
-                    &format!("{rep_br} Mbps"),
-                    rect(r.right - 124.0, r.top, r.right - 48.0, r.bottom),
-                    TEXT_PRIMARY,
+                    &ui.fmt_small,
+                    "Mbps",
+                    rect(r.right - 82.0, r.top, r.right - 46.0, r.bottom),
+                    TEXT_MUTED,
                     DWRITE_TEXT_ALIGNMENT_CENTER,
                 );
                 ui.draw_btn(
@@ -1701,7 +1775,7 @@ impl AppUiState {
                     ),
                     "+",
                     false,
-                    Action::AdjustReplayBitrate(5),
+                    Action::AdjustReplayBitrate(1),
                 );
             },
         );
@@ -1860,7 +1934,6 @@ impl AppUiState {
             cy = self.draw_custom_fps_row(rt, x, cy, w, false);
         }
 
-        let br = self.engine.settings.recording.bitrate_mbps;
         let mb_min = self.engine.settings.estimated_recording_mb_per_min();
         cy = self.draw_setting_row(
             rt,
@@ -1868,26 +1941,36 @@ impl AppUiState {
             cy,
             w,
             "Bitrate (Mbps)",
-            &format!("Estimated ~{mb_min} MB / min"),
+            &format!("Estimated ~{mb_min} MB / min (4–200 Mbps)"),
             |ui, rt, r| {
                 ui.draw_btn(
                     rt,
                     rect(
-                        r.right - 160.0,
+                        r.right - 190.0,
                         r.top + 13.0,
-                        r.right - 128.0,
+                        r.right - 158.0,
                         r.bottom - 13.0,
                     ),
                     "-",
                     false,
-                    Action::AdjustRecBitrate(-5),
+                    Action::AdjustRecBitrate(-1),
+                );
+                ui.draw_input_box(
+                    rt,
+                    rect(
+                        r.right - 152.0,
+                        r.top + 13.0,
+                        r.right - 84.0,
+                        r.bottom - 13.0,
+                    ),
+                    EditField::RecBitrate,
                 );
                 draw_text(
                     rt,
-                    &ui.fmt_mono,
-                    &format!("{br} Mbps"),
-                    rect(r.right - 124.0, r.top, r.right - 48.0, r.bottom),
-                    TEXT_PRIMARY,
+                    &ui.fmt_small,
+                    "Mbps",
+                    rect(r.right - 82.0, r.top, r.right - 46.0, r.bottom),
+                    TEXT_MUTED,
                     DWRITE_TEXT_ALIGNMENT_CENTER,
                 );
                 ui.draw_btn(
@@ -1900,7 +1983,7 @@ impl AppUiState {
                     ),
                     "+",
                     false,
-                    Action::AdjustRecBitrate(5),
+                    Action::AdjustRecBitrate(1),
                 );
             },
         );
@@ -2402,9 +2485,11 @@ impl AppUiState {
             EditField::ReplayCustomW => self.engine.settings.replay.custom_width.to_string(),
             EditField::ReplayCustomH => self.engine.settings.replay.custom_height.to_string(),
             EditField::ReplayCustomFps => self.engine.settings.replay.custom_fps.to_string(),
+            EditField::ReplayBitrate => self.engine.settings.replay.bitrate_mbps.to_string(),
             EditField::RecCustomW => self.engine.settings.recording.custom_width.to_string(),
             EditField::RecCustomH => self.engine.settings.recording.custom_height.to_string(),
             EditField::RecCustomFps => self.engine.settings.recording.custom_fps.to_string(),
+            EditField::RecBitrate => self.engine.settings.recording.bitrate_mbps.to_string(),
         }
     }
 
@@ -2479,6 +2564,25 @@ impl AppUiState {
                     Err(e) => self.edit_error = Some(e.to_string()),
                 }
             }
+            EditField::ReplayBitrate => match validate_bitrate(val, true) {
+                Ok(mbps) => {
+                    self.engine.settings.replay.bitrate_mbps = mbps;
+                    self.edit_error = None;
+                    self.active_edit = None;
+                    let _ = self.engine.save_settings();
+                    self.engine.restart_replay_if_enabled();
+                }
+                Err(e) => self.edit_error = Some(e.to_string()),
+            },
+            EditField::RecBitrate => match validate_bitrate(val, false) {
+                Ok(mbps) => {
+                    self.engine.settings.recording.bitrate_mbps = mbps;
+                    self.edit_error = None;
+                    self.active_edit = None;
+                    let _ = self.engine.save_settings();
+                }
+                Err(e) => self.edit_error = Some(e.to_string()),
+            },
             EditField::RecCustomFps => match validate_custom_fps(val) {
                 Ok(fps) => {
                     self.engine.settings.recording.custom_fps = fps;
@@ -3063,14 +3167,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_HOTKEY => {
             if let Some(action) = HotkeyAction::from_id(wparam.0 as i32) {
                 match action {
-                    HotkeyAction::ToggleRecording => state.engine.toggle_recording(),
-                    HotkeyAction::SaveReplay => state.engine.save_replay(),
-                    HotkeyAction::Screenshot => state.engine.take_screenshot(),
-                    HotkeyAction::ToggleMic => state.engine.toggle_mic(),
-                    HotkeyAction::ToggleReplay => {
-                        let next = !state.engine.settings.replay.enabled;
-                        state.engine.set_replay_enabled(next);
+                    HotkeyAction::ToggleRecording => state.execute(Action::ToggleRecording),
+                    HotkeyAction::SaveReplay => state.execute(Action::SaveReplay),
+                    HotkeyAction::Screenshot => state.execute(Action::TakeScreenshot),
+                    HotkeyAction::ToggleMic => {
+                        state.engine.toggle_mic();
+                        show_notification(
+                            NotifyKind::Info,
+                            if state.engine.settings.audio.mic_enabled {
+                                "Microphone Enabled"
+                            } else {
+                                "Microphone Muted"
+                            },
+                            "",
+                        );
                     }
+                    HotkeyAction::ToggleReplay => state.execute(Action::ToggleReplayEnabled),
                 }
                 state.update_tray_tooltip();
                 if !state.is_hidden {

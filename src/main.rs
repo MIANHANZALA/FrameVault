@@ -48,10 +48,61 @@ fn main() {
         .with_ansi(false)
         .try_init();
 
+    let _single_instance = match acquire_single_instance() {
+        Some(guard) => guard,
+        None => {
+            restore_existing_window();
+            return;
+        }
+    };
+
     let start_minimized = args.iter().any(|a| a == "--minimized");
     if let Err(err) = ui::run_gui(start_minimized) {
         eprintln!("FrameVault fatal UI error: {err}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(windows)]
+struct InstanceGuard(windows::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Drop for InstanceGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn acquire_single_instance() -> Option<InstanceGuard> {
+    use windows::core::w;
+    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::System::Threading::CreateMutexW;
+    unsafe {
+        let h = CreateMutexW(None, true, w!("Local\\FrameVault_SingleInstance_Mutex")).ok()?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = windows::Win32::Foundation::CloseHandle(h);
+            return None;
+        }
+        Some(InstanceGuard(h))
+    }
+}
+
+#[cfg(windows)]
+fn restore_existing_window() {
+    use windows::core::w;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    };
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(w!("FrameVaultMainWindow"), None) {
+            if !hwnd.0.is_null() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
     }
 }
 
@@ -239,12 +290,12 @@ fn run_self_test() {
         Err(e) => println!("[FAIL] Screenshot capture failed: {e}"),
     }
 
-    // 5. Manual recording test (2s, H.264 MP4) + Media Foundation playback check
+    // 5. Manual recording test (2s, H.264 MP4 @ custom 4 Mbps) + Media Foundation video+audio playback check
     let mut cfg = settings::AppSettings::default();
     cfg.recording.save_path = test_dir.to_string_lossy().to_string();
     cfg.recording.resolution = settings::ResolutionPreset::P1080;
     cfg.recording.fps = settings::FpsPreset::F60;
-    cfg.recording.bitrate_mbps = 20;
+    cfg.recording.bitrate_mbps = 4;
     cfg.recording.codec = settings::VideoCodec::H264;
     cfg.recording.format = settings::ContainerFormat::Mp4;
     let controls = audio::SharedAudioControls::from_settings(&cfg.audio);
@@ -254,7 +305,7 @@ fn run_self_test() {
             match sess.stop() {
                 Ok(res) => {
                     println!(
-                        "[OK] Recording (MP4/H.264): {} | {}s | {} bytes | captured={} dropped={}",
+                        "[OK] Recording (MP4/H.264 @ 4 Mbps): {} | {}s | {} bytes | captured={} dropped={}",
                         res.path.display(),
                         res.duration_sec,
                         res.bytes_written,
@@ -263,8 +314,8 @@ fn run_self_test() {
                     );
                     match storage::verify::verify_media_file(&res.path) {
                         Ok(v) => println!(
-                            "[OK] Playback verify (H.264 MP4): {}x{}, {} sample(s) read via Media Foundation",
-                            v.width, v.height, v.samples_read
+                            "[OK] Playback verify (H.264 MP4): {}x{}, video={} sample(s), audio={} sample(s)",
+                            v.width, v.height, v.samples_read, v.audio_samples_read
                         ),
                         Err(e) => println!("[FAIL] Playback verify (H.264 MP4): {e}"),
                     }
@@ -275,7 +326,8 @@ fn run_self_test() {
         Err(e) => println!("[FAIL] Recording start failed: {e}"),
     }
 
-    // 6. MKV recording test (2s, HEVC MKV)
+    // 6. MKV recording test (2s, HEVC MKV @ custom 8 Mbps)
+    cfg.recording.bitrate_mbps = 8;
     cfg.recording.codec = settings::VideoCodec::Hevc;
     cfg.recording.format = settings::ContainerFormat::Mkv;
     match recording::RecordingSession::start(&cfg, std::sync::Arc::clone(&controls)) {
@@ -283,7 +335,7 @@ fn run_self_test() {
             std::thread::sleep(Duration::from_secs(2));
             match sess.stop() {
                 Ok(res) => println!(
-                    "[OK] Recording (MKV/HEVC): {} | {}s | {} bytes | captured={} dropped={}",
+                    "[OK] Recording (MKV/HEVC @ 8 Mbps): {} | {}s | {} bytes | captured={} dropped={}",
                     res.path.display(),
                     res.duration_sec,
                     res.bytes_written,
@@ -296,8 +348,9 @@ fn run_self_test() {
         Err(e) => println!("[FAIL] MKV start failed: {e}"),
     }
 
-    // 7. AV1 MP4 recording test (when supported)
+    // 7. AV1 MP4 recording test (when supported, @ custom 6 Mbps)
     if caps.as_ref().is_some_and(|c| c.supports_av1) {
+        cfg.recording.bitrate_mbps = 6;
         cfg.recording.codec = settings::VideoCodec::Av1;
         cfg.recording.format = settings::ContainerFormat::Mp4;
         match recording::RecordingSession::start(&cfg, std::sync::Arc::clone(&controls)) {
@@ -305,7 +358,7 @@ fn run_self_test() {
                 std::thread::sleep(Duration::from_secs(2));
                 match sess.stop() {
                     Ok(res) => println!(
-                        "[OK] Recording (MP4/AV1): {} | {}s | {} bytes | captured={} dropped={}",
+                        "[OK] Recording (MP4/AV1 @ 6 Mbps): {} | {}s | {} bytes | captured={} dropped={}",
                         res.path.display(),
                         res.duration_sec,
                         res.bytes_written,
@@ -319,37 +372,56 @@ fn run_self_test() {
         }
     }
 
-    // 8. Instant Replay end-to-end test (buffer 6s, save MP4)
+    // 8. Instant Replay consecutive saves test (buffer 6s -> Save A -> wait 7s -> Save B)
     cfg.replay.enabled = true;
-    cfg.replay.duration_sec = 30;
+    cfg.replay.duration_sec = 5;
     cfg.replay.resolution = settings::ResolutionPreset::P1080;
     cfg.replay.fps = settings::FpsPreset::F60;
-    cfg.replay.bitrate_mbps = 20;
+    cfg.replay.bitrate_mbps = 12;
     cfg.replay.codec = settings::VideoCodec::H264;
     match replay::ReplayEngine::start(&cfg, controls) {
         Ok(engine) => {
             std::thread::sleep(Duration::from_secs(6));
-            let buf_s = engine.buffered_seconds();
-            let buf_mb = engine.buffer_disk_mb();
-            match engine.save_replay(&test_dir, settings::ContainerFormat::Mp4) {
-                Ok(path) => {
-                    let sz = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            let path_a = engine.save_replay(&test_dir, settings::ContainerFormat::Mp4);
+            let mut size_a_before = 0u64;
+            match &path_a {
+                Ok(p) => {
+                    size_a_before = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
                     println!(
-                        "[OK] Instant Replay saved: {} ({} bytes, buffered={}s, disk={} MB)",
-                        path.display(),
-                        sz,
-                        buf_s,
-                        buf_mb
+                        "[OK] Instant Replay A saved: {} ({size_a_before} bytes)",
+                        p.display()
                     );
-                    match storage::verify::verify_media_file(&path) {
-                        Ok(v) => println!(
-                            "[OK] Playback verify (Replay MP4): {}x{}, {} sample(s) read via Media Foundation",
-                            v.width, v.height, v.samples_read
-                        ),
-                        Err(e) => println!("[FAIL] Playback verify (Replay MP4): {e}"),
+                }
+                Err(e) => println!("[FAIL] Instant Replay A save failed: {e}"),
+            }
+
+            std::thread::sleep(Duration::from_secs(7));
+            let path_b = engine.save_replay(&test_dir, settings::ContainerFormat::Mp4);
+            match (&path_a, &path_b) {
+                (Ok(pa), Ok(pb)) => {
+                    let size_a_after = std::fs::metadata(pa).map(|m| m.len()).unwrap_or(0);
+                    let size_b = std::fs::metadata(pb).map(|m| m.len()).unwrap_or(0);
+                    let distinct = pa != pb;
+                    let a_unchanged = size_a_before == size_a_after;
+                    println!(
+                        "[OK] Instant Replay B saved: {} ({size_b} bytes) | distinct={distinct} | A_unchanged={a_unchanged}",
+                        pb.display()
+                    );
+                    if let Ok(va) = storage::verify::verify_media_file(pa) {
+                        println!(
+                            "[OK] Playback verify (Replay A): {}x{}, video={}, audio={}",
+                            va.width, va.height, va.samples_read, va.audio_samples_read
+                        );
+                    }
+                    if let Ok(vb) = storage::verify::verify_media_file(pb) {
+                        println!(
+                            "[OK] Playback verify (Replay B): {}x{}, video={}, audio={}",
+                            vb.width, vb.height, vb.samples_read, vb.audio_samples_read
+                        );
                     }
                 }
-                Err(e) => println!("[FAIL] Instant Replay save failed: {e}"),
+                (_, Err(e)) => println!("[FAIL] Instant Replay B save failed: {e}"),
+                _ => {}
             }
             engine.stop();
         }

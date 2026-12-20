@@ -4,9 +4,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const REPLAY_DURATION_PRESETS_SEC: &[u32] = &[30, 60, 120, 180, 300, 600, 900, 1800];
-pub const MIN_REPLAY_BITRATE_MBPS: u32 = 5;
+pub const MIN_REPLAY_BITRATE_MBPS: u32 = 4;
 pub const MAX_REPLAY_BITRATE_MBPS: u32 = 150;
-pub const MIN_RECORD_BITRATE_MBPS: u32 = 5;
+pub const MIN_RECORD_BITRATE_MBPS: u32 = 4;
 pub const MAX_RECORD_BITRATE_MBPS: u32 = 200;
 pub const MIN_CUSTOM_DIM: u32 = 320;
 pub const MAX_CUSTOM_WIDTH: u32 = 7680;
@@ -537,6 +537,24 @@ pub fn validate_custom_resolution(
     Ok((width & !1, height & !1))
 }
 
+pub fn validate_bitrate(mbps: u32, is_replay: bool) -> Result<u32> {
+    let (min, max, label) = if is_replay {
+        (MIN_REPLAY_BITRATE_MBPS, MAX_REPLAY_BITRATE_MBPS, "Replay")
+    } else {
+        (
+            MIN_RECORD_BITRATE_MBPS,
+            MAX_RECORD_BITRATE_MBPS,
+            "Recording",
+        )
+    };
+    if !(min..=max).contains(&mbps) {
+        return Err(FrameVaultError::InvalidSettings(format!(
+            "{label} bitrate must be between {min} and {max} Mbps."
+        )));
+    }
+    Ok(mbps)
+}
+
 pub fn validate_custom_fps(fps: u32) -> Result<u32> {
     if !(MIN_FPS..=MAX_FPS).contains(&fps) {
         return Err(FrameVaultError::InvalidSettings(format!(
@@ -680,6 +698,30 @@ mod tests {
         assert_eq!(validate_custom_fps(90).unwrap(), 90);
         assert!(validate_custom_fps(5).is_err());
         assert!(validate_custom_fps(300).is_err());
+    }
+
+    #[test]
+    fn custom_bitrate_supports_four_mbps_and_persists_independently() {
+        for br in [4, 5, 6, 7, 8, 50, 150] {
+            assert_eq!(validate_bitrate(br, true).unwrap(), br);
+            assert_eq!(validate_bitrate(br, false).unwrap(), br);
+        }
+        assert!(validate_bitrate(3, true).is_err());
+        assert!(validate_bitrate(151, true).is_err());
+        assert!(validate_bitrate(3, false).is_err());
+        assert!(validate_bitrate(201, false).is_err());
+
+        let dir = std::env::temp_dir().join("framevault_bitrate_persist_test");
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("settings.json");
+        let mut s = AppSettings::default();
+        s.replay.bitrate_mbps = 4;
+        s.recording.bitrate_mbps = 7;
+        s.save_to(&path).unwrap();
+        let loaded = AppSettings::load_from(&path).unwrap();
+        assert_eq!(loaded.replay.bitrate_mbps, 4);
+        assert_eq!(loaded.recording.bitrate_mbps, 7);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

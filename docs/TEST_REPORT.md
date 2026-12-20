@@ -50,3 +50,15 @@
 - Manual multi-DPI visual walkthrough across 100% / 125% / 150% scaling and exclusive-fullscreen DX12 games.
 - Physical microphone hot-unplug/re-plug during active recording.
 - Clean Windows VM installer run.
+
+---
+
+## Release Fix Pass Verification (2026-12-20)
+
+- **Custom Bitrate (4–150/200 Mbps editable input + `−`/`+` steppers)**: Unit tests (`19 passed; 0 failed`) and real hardware NVENC tests passed at `4 Mbps` (H.264 MP4: `359,278 bytes`, `0` dropped), `8 Mbps` (HEVC MKV: `471,341 bytes`, `0` dropped), and `6 Mbps` (AV1 MP4: `1,079,261 bytes`, `0` dropped).
+- **Border-free capture**: `SetIsBorderRequired(false)` added to Windows Graphics Capture fallback (`src/capture/wgc.rs`); no desktop overlay windows exist in the codebase.
+- **Desktop/Headphone Audio (`WASAPI loopback` + `AAC-LC`)**: Removed `AUDCLNT_STREAMFLAGS_EVENTCALLBACK` on loopback, added `eMultimedia` endpoint selection with dynamic default-device switching, added 1024-frame (`4096`-byte) PCM accumulator and silence pacing. Confirmed `Opened WASAPI endpoint is_loopback=true device=Headphones (HyperX Cloud III)` and Media Foundation decoded **`audio=5 sample(s)`** in H.264 MP4, Replay A MP4, and Replay B MP4.
+- **Consecutive Instant Replay Isolation**: Added `Arc<SegmentFile>` ref-counted segment cleanup, unique millisecond+sequence filenames, and fixed keyframe window selection in `remux_segments`. Verified both via unit tests (`consecutive_saves_after_window_do_not_overlap`, `arc_segment_file_prevents_deletion_during_active_save`) and real RTX 4070 hardware:
+  - Replay A: `1,334,329 bytes` — `1920×1080`, `video=5`, `audio=5`
+  - Replay B (+7s): `1,372,160 bytes`, `distinct=true`, `A_unchanged=true` — `1920×1080`, `video=5`, `audio=5`
+- **Notifications & Single Instance**: Added native dark bottom-right popup (`src/ui/notify.rs`, `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`, 3s auto-dismiss, deduplicated) and named single-instance mutex (`Local\FrameVault_SingleInstance_Mutex`).

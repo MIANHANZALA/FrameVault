@@ -110,6 +110,7 @@ impl WgcCapturer {
                 }
             })?;
             let _ = session.SetIsCursorCaptureEnabled(true);
+            let _ = session.SetIsBorderRequired(false);
             session
                 .StartCapture()
                 .map_err(|e| FrameVaultError::CaptureFailed {
