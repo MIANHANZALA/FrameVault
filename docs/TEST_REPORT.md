@@ -62,3 +62,23 @@
   - Replay A: `1,334,329 bytes` — `1920×1080`, `video=5`, `audio=5`
   - Replay B (+7s): `1,372,160 bytes`, `distinct=true`, `A_unchanged=true` — `1920×1080`, `video=5`, `audio=5`
 - **Notifications & Single Instance**: Added native dark bottom-right popup (`src/ui/notify.rs`, `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`, 3s auto-dismiss, deduplicated) and named single-instance mutex (`Local\FrameVault_SingleInstance_Mutex`).
+
+---
+
+## Notification DPI/Work-Area Fix & Hard Replay-Boundary Verification (2026-12-20)
+
+- **Automated Checks**: `cargo fmt --check`, `cargo test` (**`26 passed; 0 failed`**), `cargo clippy --all-targets`, `cargo build --release --bin framevault`, `cargo build --release --bin framevault-setup --features embed-exe` — all exit `0`.
+- **Notification UI Glitch Root Cause & Fix (`src/ui/notify.rs`)**:
+  - Root cause: `TOAST_W=316` / `TOAST_H=64` were passed as raw physical pixels to `SetWindowPos`, while Direct2D rendered at monitor DPI (`144 DPI` / `150%` on `2560×1600`) without `SetDpi` or `Resize`, and `DWRITE_WORD_WRAPPING_NO_WRAP` clipped long filenames.
+  - Fix: Query primary monitor `rcWork` via `MonitorFromPoint`/`GetMonitorInfoW` (fallback `SPI_GETWORKAREA`) and effective DPI via `GetDpiForMonitor` (fallback `GetDpiForWindow`); measure wrapped title+detail height dynamically via `IDWriteTextLayout` (`DWRITE_WORD_WRAPPING_EMERGENCY_BREAK`); call `rt.Resize` + `rt.SetDpi(dpi, dpi)`; clamp strictly inside `rcWork` with DPI-scaled 16-DIP margin; keep `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`.
+  - **Unit tests**: `toast_fits_above_taskbar_across_resolutions_and_dpis` (96/120/144/192 DPI; 1080p/1440p/1600p/4K), `toast_respects_negative_multimonitor_and_top_left_taskbar`, `toast_clamps_gracefully_in_small_work_area`.
+  - **Live hardware check**: `toast=(2026,1390..2536,1504) size=510×114 | work=(0,0..2560,1528) | dpi=144 | inside_work_area=true` (24px clearance strictly above taskbar).
+- **Hard Replay-Boundary Generation/Epoch Architecture (`src/replay/mod.rs`)**:
+  - Added `ReplayBufferState` with monotonic `generation_id`, `generation_start_pts_100ns`, atomic boundary cut channel (`BoundaryCutRequest`), pre-flight output dir / disk-space validation (failed saves never mutate the active buffer), minimum 0.1s post-boundary duration guard, forced IDR keyframe at every new generation start, strict audio boundary isolation (`pkt.pts_100ns >= audio_min_pts_100ns`), and non-blocking async snapshot finalization (`save_replay_async`) with `Arc<SegmentFile>` lifetime safety.
+  - **Unit tests**: Scenarios A & B (300s/5-min window, 10s post-A clip = 10s with zero 0xAA leakage), C (immediate save → `ReplayUnavailable`, generation unchanged), D (concurrent async remux while G+1 captures & saves B), E (failed preflight preserves active buffer), F (pre-IDR audio/video dropped, post-IDR audio/video rebased to `0`).
+  - **Live RTX 4070 hardware self-test (`duration_sec=300`)**:
+    - Replay A (MP4): `gen 1->2 | dur=5.85s | 1,829,847 bytes` — MF verified `1920×1080, video=5, audio=5`
+    - Replay B (immediate save): `[OK] Replay B immediate save cleanly rejected (ReplayUnavailable, gen=2)`
+    - Replay C (+10s inside 300s window, MP4): `gen 2->3 | dur=10.01s | 2,874,227 bytes | distinct=true | A_unchanged=true | gen_advanced=true` — MF verified `1920×1080, video=5, audio=5`
+    - Replay D (async MKV cut): returned immediately (`new_gen=4`), finalized `dur=6.01s | 1,675,512 bytes`
+- **Additional UI fix (`src/ui/mod.rs`)**: Added `EditField::ReplayBitrate` to `is_replay` in `handle_edit_keydown`, wired `WM_REPLAY_SAVE_DONE = 0x8000 + 47` for non-blocking background save notifications (`"{filename} — New replay buffer started"`).

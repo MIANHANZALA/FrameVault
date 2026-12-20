@@ -8,11 +8,12 @@ use crate::storage::{
     create_muxer, ensure_disk_space, generate_capture_filename, AudioPacket, AudioTrackConfig,
     MuxConfig, VideoPacket,
 };
+use crossbeam_channel::{bounded, Receiver, Sender};
 use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -23,10 +24,19 @@ const SEG_MAGIC: &[u8; 4] = b"FVSG";
 const TAG_VIDEO: u8 = 1;
 const TAG_AUDIO: u8 = 2;
 
+/// Metadata returned when an Instant Replay generation is saved.
+#[derive(Debug, Clone)]
+pub struct SavedReplayInfo {
+    pub path: PathBuf,
+    pub generation_id: u64,
+    pub new_generation_id: u64,
+    pub duration_sec: f64,
+}
+
 /// Reference-counted segment file handle.
 /// The underlying `.fvseg` file is deleted ONLY when the last `Arc<SegmentFile>` drops,
-/// guaranteeing background rolling-buffer pruning can never delete a segment that is
-/// currently being remuxed by an active or concurrent `save_replay()`.
+/// guaranteeing background rolling-buffer pruning or epoch resets can never delete a segment
+/// that is currently being remuxed by an active or concurrent `save_replay()`.
 #[derive(Debug)]
 struct SegmentFile {
     path: PathBuf,
@@ -42,6 +52,7 @@ impl Drop for SegmentFile {
 struct SegmentMeta {
     #[allow(dead_code)]
     id: u64,
+    generation_id: u64,
     file: Arc<SegmentFile>,
     start_pts_100ns: u64,
     end_pts_100ns: u64,
@@ -49,7 +60,28 @@ struct SegmentMeta {
 }
 
 #[derive(Debug, Clone)]
-struct SharedBufferMeta {
+struct ReplaySnapshot {
+    generation_id: u64,
+    new_generation_id: u64,
+    segments: Vec<SegmentMeta>,
+    cutoff_pts: u64,
+    end_pts: u64,
+    mux_config: MuxConfig,
+    duration_sec: f64,
+}
+
+struct BoundaryCutRequest {
+    reply_tx: Sender<Result<ReplaySnapshot>>,
+}
+
+/// Pure, unit-testable state machine managing hard replay-buffer generations/epochs.
+/// Every successful `cut_generation_snapshot` drains the active generation's segments into an
+/// immutable snapshot, advances `generation_id`, and sets `generation_start_pts_100ns` to the exact
+/// save boundary so subsequent saves can NEVER reach backward across a previous save boundary.
+#[derive(Debug, Clone)]
+struct ReplayBufferState {
+    generation_id: u64,
+    generation_start_pts_100ns: u64,
     segments: VecDeque<SegmentMeta>,
     codec: VideoCodec,
     width: u32,
@@ -59,13 +91,118 @@ struct SharedBufferMeta {
     audio_tracks: Vec<AudioTrackConfig>,
 }
 
-/// Disk-backed rolling Instant Replay engine.
+impl ReplayBufferState {
+    fn new(codec: VideoCodec, fps: u32) -> Self {
+        Self {
+            generation_id: 1,
+            generation_start_pts_100ns: 0,
+            segments: VecDeque::new(),
+            codec,
+            width: 0,
+            height: 0,
+            fps,
+            video_codec_config: Vec::new(),
+            audio_tracks: Vec::new(),
+        }
+    }
+
+    fn push_segment(&mut self, seg: SegmentMeta, max_buffer_100ns: u64) {
+        if seg.generation_id != self.generation_id {
+            return;
+        }
+        self.segments.push_back(seg);
+        prune_expired_segments(&mut self.segments, max_buffer_100ns);
+    }
+
+    fn cut_generation_snapshot(
+        &mut self,
+        boundary_pts_100ns: u64,
+        window_100ns: u64,
+        format: ContainerFormat,
+    ) -> Result<ReplaySnapshot> {
+        if self.segments.is_empty() || width_invalid(self.width, self.height) {
+            return Err(FrameVaultError::ReplayUnavailable);
+        }
+
+        let current_gen = self.generation_id;
+        let gen_start = self.generation_start_pts_100ns;
+        let latest_pts = self
+            .segments
+            .back()
+            .map(|s| s.end_pts_100ns)
+            .unwrap_or(boundary_pts_100ns);
+        let cutoff = latest_pts.saturating_sub(window_100ns).max(gen_start);
+
+        // Atomically drain all segments out of the live rolling buffer.
+        // Ownership of `Arc<SegmentFile>` moves to the returned snapshot.
+        let drained: Vec<SegmentMeta> = self.segments.drain(..).collect();
+        let selected: Vec<SegmentMeta> = drained
+            .into_iter()
+            .filter(|s| {
+                s.generation_id == current_gen
+                    && s.end_pts_100ns >= cutoff
+                    && s.start_pts_100ns <= latest_pts
+            })
+            .collect();
+
+        if selected.is_empty() {
+            return Err(FrameVaultError::ReplayUnavailable);
+        }
+
+        let snap_start = selected
+            .first()
+            .map(|s| s.start_pts_100ns.max(cutoff))
+            .unwrap_or(cutoff);
+        let snap_end = selected
+            .last()
+            .map(|s| s.end_pts_100ns)
+            .unwrap_or(latest_pts);
+        let duration_100ns = snap_end.saturating_sub(snap_start);
+        // Require at least ~0.1s of new post-boundary footage so an immediate double-tap
+        // right after Save A never creates a useless 0.00s single-frame clip.
+        if duration_100ns < 1_000_000 {
+            self.segments.extend(selected);
+            return Err(FrameVaultError::ReplayUnavailable);
+        }
+        let duration_sec = duration_100ns as f64 / 10_000_000.0;
+
+        // Hard boundary: advance generation epoch immediately.
+        let new_gen = current_gen.saturating_add(1);
+        self.generation_id = new_gen;
+        self.generation_start_pts_100ns = boundary_pts_100ns;
+
+        Ok(ReplaySnapshot {
+            generation_id: current_gen,
+            new_generation_id: new_gen,
+            segments: selected,
+            cutoff_pts: cutoff,
+            end_pts: latest_pts,
+            mux_config: MuxConfig {
+                format,
+                codec: self.codec,
+                width: self.width,
+                height: self.height,
+                fps_num: self.fps.max(1),
+                fps_den: 1,
+                video_codec_config: self.video_codec_config.clone(),
+                audio_tracks: self.audio_tracks.clone(),
+            },
+            duration_sec,
+        })
+    }
+}
+
+/// Disk-backed rolling Instant Replay engine with hard generation/epoch boundaries.
 /// Writes compact 5-second GOP-aligned segments to `%LocalAppData%\FrameVault\replay_buffer\`
 /// so RAM usage remains bounded regardless of whether duration is 30 seconds or 30 minutes.
 pub struct ReplayEngine {
     stop_flag: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
-    shared: Arc<Mutex<SharedBufferMeta>>,
+    shared: Arc<Mutex<ReplayBufferState>>,
+    generation_atomic: Arc<AtomicU64>,
+    cut_tx: Sender<BoundaryCutRequest>,
+    save_cut_lock: Mutex<()>,
+    active_saves: Arc<Mutex<Vec<JoinHandle<()>>>>,
     pub counters: Arc<PerfCounters>,
     buffer_dir: PathBuf,
     target_duration_sec: u32,
@@ -80,15 +217,12 @@ impl ReplayEngine {
         let required_mb = settings.estimated_replay_disk_mb().clamp(64, 2048);
         ensure_disk_space(&buffer_dir, required_mb)?;
 
-        let shared = Arc::new(Mutex::new(SharedBufferMeta {
-            segments: VecDeque::new(),
-            codec: settings.replay.codec,
-            width: 0,
-            height: 0,
-            fps: settings.replay.fps.resolve(settings.replay.custom_fps),
-            video_codec_config: Vec::new(),
-            audio_tracks: Vec::new(),
-        }));
+        let shared = Arc::new(Mutex::new(ReplayBufferState::new(
+            settings.replay.codec,
+            settings.replay.fps.resolve(settings.replay.custom_fps),
+        )));
+        let generation_atomic = Arc::new(AtomicU64::new(1));
+        let (cut_tx, cut_rx) = bounded::<BoundaryCutRequest>(8);
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let counters = PerfCounters::new();
@@ -96,6 +230,7 @@ impl ReplayEngine {
 
         let sf = Arc::clone(&stop_flag);
         let sh = Arc::clone(&shared);
+        let ga = Arc::clone(&generation_atomic);
         let ctr = Arc::clone(&counters);
         let cfg = settings.clone();
         let buf_dir_clone = buffer_dir.clone();
@@ -103,7 +238,9 @@ impl ReplayEngine {
         let join = thread::Builder::new()
             .name("fv-replay".into())
             .spawn(move || {
-                if let Err(e) = run_replay_loop(cfg, buf_dir_clone, audio_controls, sf, sh, ctr) {
+                if let Err(e) =
+                    run_replay_loop(cfg, buf_dir_clone, audio_controls, sf, sh, ga, cut_rx, ctr)
+                {
                     warn!("Instant Replay loop exited with error: {e}");
                 }
             })?;
@@ -112,68 +249,100 @@ impl ReplayEngine {
             stop_flag,
             join: Some(join),
             shared,
+            generation_atomic,
+            cut_tx,
+            save_cut_lock: Mutex::new(()),
+            active_saves: Arc::new(Mutex::new(Vec::new())),
             counters,
             buffer_dir,
             target_duration_sec,
         })
     }
 
-    /// Snapshots the trailing replay window and remuxes it into an independent, finalized
-    /// MP4/MKV file without interrupting or clearing the live rolling buffer.
-    ///
-    /// Safe for concurrent saves and simultaneous background buffer pruning because every
-    /// snapshotted segment holds an `Arc<SegmentFile>` keeping its temp file alive until
-    /// remuxing completes.
-    pub fn save_replay(&self, output_dir: &Path, format: ContainerFormat) -> Result<PathBuf> {
-        fs::create_dir_all(output_dir)?;
-        let (selected, cutoff_pts, end_pts, codec, width, height, fps, codec_cfg, audio_tracks) = {
-            let guard = self
-                .shared
-                .lock()
-                .map_err(|_| FrameVaultError::ReplayUnavailable)?;
-            if guard.segments.is_empty() || width_invalid(guard.width, guard.height) {
-                return Err(FrameVaultError::ReplayUnavailable);
-            }
-            let latest_pts = guard.segments.back().map(|s| s.end_pts_100ns).unwrap_or(0);
-            let window_100ns = u64::from(self.target_duration_sec) * 10_000_000;
-            let cutoff = latest_pts.saturating_sub(window_100ns);
-            let segs = snapshot_segments_for_window(&guard.segments, cutoff, latest_pts);
-            (
-                segs,
-                cutoff,
-                latest_pts,
-                guard.codec,
-                guard.width,
-                guard.height,
-                guard.fps,
-                guard.video_codec_config.clone(),
-                guard.audio_tracks.clone(),
-            )
-        };
+    pub fn generation_id(&self) -> u64 {
+        self.generation_atomic.load(Ordering::Acquire)
+    }
 
-        if selected.is_empty() {
-            return Err(FrameVaultError::ReplayUnavailable);
+    /// Pre-validates output path and disk space, then asks the capture loop to atomically
+    /// flush the active segment, cut a hard generation boundary, and immediately begin
+    /// capturing into the next generation with a forced IDR keyframe.
+    fn cut_snapshot(&self, output_dir: &Path, format: ContainerFormat) -> Result<ReplaySnapshot> {
+        // Pre-flight checks BEFORE touching the live buffer so failed saves never lose footage.
+        preflight_output_dir(output_dir)?;
+
+        let _cut_guard = self
+            .save_cut_lock
+            .lock()
+            .map_err(|_| FrameVaultError::ReplayUnavailable)?;
+
+        let (reply_tx, reply_rx) = bounded::<Result<ReplaySnapshot>>(1);
+        self.cut_tx
+            .send(BoundaryCutRequest { reply_tx })
+            .map_err(|_| FrameVaultError::ReplayUnavailable)?;
+
+        let mut snap = reply_rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| FrameVaultError::ReplayUnavailable)??;
+        snap.mux_config.format = format;
+        Ok(snap)
+    }
+
+    /// Atomically cuts a hard replay generation boundary and finalizes the snapshot on the
+    /// calling thread while capture & encoding immediately continue into the new generation.
+    pub fn save_replay(
+        &self,
+        output_dir: &Path,
+        format: ContainerFormat,
+    ) -> Result<SavedReplayInfo> {
+        let snap = self.cut_snapshot(output_dir, format)?;
+        finalize_snapshot(output_dir, format, snap)
+    }
+
+    /// Atomically cuts a hard replay generation boundary and spawns a background worker to
+    /// finalize the immutable snapshot without blocking capture, encoding, or the UI thread.
+    /// Returns the newly started generation ID immediately.
+    pub fn save_replay_async<F>(
+        &self,
+        output_dir: &Path,
+        format: ContainerFormat,
+        on_complete: F,
+    ) -> Result<u64>
+    where
+        F: FnOnce(Result<SavedReplayInfo>) + Send + 'static,
+    {
+        self.prune_finished_saves();
+        let snap = self.cut_snapshot(output_dir, format)?;
+        let new_gen = snap.new_generation_id;
+        let out_dir = output_dir.to_path_buf();
+
+        let handle = thread::Builder::new()
+            .name(format!("fv-replay-save-g{}", snap.generation_id))
+            .spawn(move || {
+                let res = finalize_snapshot(&out_dir, format, snap);
+                on_complete(res);
+            })?;
+
+        if let Ok(mut saves) = self.active_saves.lock() {
+            saves.push(handle);
         }
+        Ok(new_gen)
+    }
 
-        let filename = generate_capture_filename("FrameVault_Replay", format.extension());
-        let out_path = output_dir.join(filename);
-        remux_segments(
-            &selected,
-            cutoff_pts,
-            end_pts,
-            &out_path,
-            MuxConfig {
-                format,
-                codec,
-                width,
-                height,
-                fps_num: fps.max(1),
-                fps_den: 1,
-                video_codec_config: codec_cfg,
-                audio_tracks,
-            },
-        )?;
-        Ok(out_path)
+    fn prune_finished_saves(&self) {
+        if let Ok(mut saves) = self.active_saves.lock() {
+            saves.retain(|h| !h.is_finished());
+        }
+    }
+
+    fn join_active_saves(&self) {
+        let pending = if let Ok(mut saves) = self.active_saves.lock() {
+            std::mem::take(&mut *saves)
+        } else {
+            Vec::new()
+        };
+        for h in pending {
+            let _ = h.join();
+        }
     }
 
     pub fn buffered_seconds(&self) -> u64 {
@@ -194,11 +363,16 @@ impl ReplayEngine {
         guard.segments.iter().map(|s| s.size_bytes).sum::<u64>() / (1024 * 1024)
     }
 
+    pub fn target_duration_sec(&self) -> u32 {
+        self.target_duration_sec
+    }
+
     pub fn stop(mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
+        self.join_active_saves();
         if let Ok(mut guard) = self.shared.lock() {
             guard.segments.clear();
         }
@@ -212,6 +386,7 @@ impl Drop for ReplayEngine {
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
+        self.join_active_saves();
         if let Ok(mut guard) = self.shared.lock() {
             guard.segments.clear();
         }
@@ -219,17 +394,43 @@ impl Drop for ReplayEngine {
     }
 }
 
-/// Selects only segments that intersect the requested `[cutoff_pts ..= end_pts]` window.
-fn snapshot_segments_for_window(
-    segments: &VecDeque<SegmentMeta>,
-    cutoff_pts: u64,
-    end_pts: u64,
-) -> Vec<SegmentMeta> {
-    segments
-        .iter()
-        .filter(|s| s.end_pts_100ns >= cutoff_pts && s.start_pts_100ns <= end_pts)
-        .cloned()
-        .collect()
+fn preflight_output_dir(output_dir: &Path) -> Result<()> {
+    fs::create_dir_all(output_dir)?;
+    ensure_disk_space(output_dir, 32)?;
+    let probe = output_dir.join(format!(".fv_write_probe_{}", std::process::id()));
+    let mut f = File::create(&probe)?;
+    let _ = f.write_all(b"ok");
+    drop(f);
+    let _ = fs::remove_file(&probe);
+    Ok(())
+}
+
+fn finalize_snapshot(
+    output_dir: &Path,
+    format: ContainerFormat,
+    snap: ReplaySnapshot,
+) -> Result<SavedReplayInfo> {
+    let filename = generate_capture_filename("FrameVault_Replay", format.extension());
+    let out_path = output_dir.join(filename);
+    let written_duration_sec = remux_segments(
+        &snap.segments,
+        snap.generation_id,
+        snap.cutoff_pts,
+        snap.end_pts,
+        &out_path,
+        snap.mux_config,
+    )?;
+
+    Ok(SavedReplayInfo {
+        path: out_path,
+        generation_id: snap.generation_id,
+        new_generation_id: snap.new_generation_id,
+        duration_sec: if written_duration_sec > 0.0 {
+            written_duration_sec
+        } else {
+            snap.duration_sec
+        },
+    })
 }
 
 fn prune_expired_segments(segments: &mut VecDeque<SegmentMeta>, max_buffer_100ns: u64) {
@@ -252,12 +453,15 @@ fn width_invalid(w: u32, h: u32) -> bool {
     w == 0 || h == 0
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_replay_loop(
     settings: AppSettings,
     buffer_dir: PathBuf,
     audio_controls: Arc<SharedAudioControls>,
     stop_flag: Arc<AtomicBool>,
-    shared: Arc<Mutex<SharedBufferMeta>>,
+    shared: Arc<Mutex<ReplayBufferState>>,
+    generation_atomic: Arc<AtomicU64>,
+    cut_rx: Receiver<BoundaryCutRequest>,
     counters: Arc<PerfCounters>,
 ) -> Result<()> {
     let disp = find_display(&settings.selected_display)?;
@@ -337,6 +541,7 @@ fn run_replay_loop(
     let mut seg_id = 0u64;
     let mut seg_writer: Option<BufWriter<File>> = None;
     let mut seg_path = PathBuf::new();
+    let mut seg_gen = 1u64;
     let mut seg_start_pts = 0u64;
     let mut seg_end_pts = 0u64;
     let mut seg_bytes = 0u64;
@@ -346,14 +551,17 @@ fn run_replay_loop(
     let mut last_tex_opt = None;
     let mut frame_dirty = false;
     let mut have_encoded_once = false;
+    let mut audio_min_pts_100ns = 0u64;
+    let mut deferred_audio: VecDeque<AudioPacket> = VecDeque::new();
 
+    let window_100ns = u64::from(settings.replay.duration_sec) * 10_000_000;
     // Keep configured duration plus one active segment margin for clean keyframe alignment.
-    let max_buffer_100ns =
-        (u64::from(settings.replay.duration_sec) + SEGMENT_DURATION_SEC) * 10_000_000;
+    let max_buffer_100ns = window_100ns + SEGMENT_DURATION_SEC * 10_000_000;
 
     let finalize_seg = |writer: &mut Option<BufWriter<File>>,
                         path: &Path,
                         id: u64,
+                        gen_id: u64,
                         start_pts: u64,
                         end_pts: u64,
                         size_bytes: u64| {
@@ -361,16 +569,19 @@ fn run_replay_loop(
             let _ = w.flush();
             if size_bytes > 4 {
                 if let Ok(mut g) = shared.lock() {
-                    g.segments.push_back(SegmentMeta {
-                        id,
-                        file: Arc::new(SegmentFile {
-                            path: path.to_path_buf(),
-                        }),
-                        start_pts_100ns: start_pts,
-                        end_pts_100ns: end_pts,
-                        size_bytes,
-                    });
-                    prune_expired_segments(&mut g.segments, max_buffer_100ns);
+                    g.push_segment(
+                        SegmentMeta {
+                            id,
+                            generation_id: gen_id,
+                            file: Arc::new(SegmentFile {
+                                path: path.to_path_buf(),
+                            }),
+                            start_pts_100ns: start_pts,
+                            end_pts_100ns: end_pts,
+                            size_bytes,
+                        },
+                        max_buffer_100ns,
+                    );
                 }
             } else {
                 let _ = fs::remove_file(path);
@@ -378,8 +589,113 @@ fn run_replay_loop(
         }
     };
 
+    let handle_boundary_cut =
+        |req: BoundaryCutRequest,
+         seg_writer: &mut Option<BufWriter<File>>,
+         seg_path: &Path,
+         seg_id: u64,
+         seg_gen: &mut u64,
+         seg_start_pts: u64,
+         seg_end_pts: &mut u64,
+         seg_bytes: &mut u64,
+         need_idr: &mut bool,
+         audio_min_pts_100ns: &mut u64,
+         deferred_audio: &mut VecDeque<AudioPacket>| {
+            let boundary_pts = clock.elapsed_100ns();
+            // Drain audio packets belonging strictly to the closing generation.
+            while let Ok(pkt) = audio_rx.try_recv() {
+                if pkt.pts_100ns < *audio_min_pts_100ns {
+                    continue;
+                }
+                if pkt.pts_100ns <= boundary_pts {
+                    if let Some(w) = seg_writer.as_mut() {
+                        if let Ok(n) = write_seg_audio(w, &pkt) {
+                            *seg_bytes += n as u64;
+                            *seg_end_pts = (*seg_end_pts).max(pkt.pts_100ns);
+                        }
+                    }
+                } else {
+                    deferred_audio.push_back(pkt);
+                }
+            }
+
+            // Flush the currently open segment into the closing generation so clips captured
+            // between 0..5 seconds after a previous save are immediately available.
+            finalize_seg(
+                seg_writer,
+                seg_path,
+                seg_id,
+                *seg_gen,
+                seg_start_pts,
+                *seg_end_pts,
+                *seg_bytes,
+            );
+            *seg_bytes = 0;
+
+            let cut_res = match shared.lock() {
+                Ok(mut g) => {
+                    g.cut_generation_snapshot(boundary_pts, window_100ns, ContainerFormat::Mp4)
+                }
+                Err(_) => Err(FrameVaultError::ReplayUnavailable),
+            };
+
+            if let Ok(ref snap) = cut_res {
+                *seg_gen = snap.new_generation_id;
+                generation_atomic.store(snap.new_generation_id, Ordering::Release);
+                *audio_min_pts_100ns = boundary_pts.saturating_add(1);
+                // Force the very first frame of the new generation to be an IDR keyframe
+                // starting a brand-new segment file.
+                *need_idr = true;
+                deferred_audio.retain(|p| p.pts_100ns >= *audio_min_pts_100ns);
+                info!(
+                    saved_gen = snap.generation_id,
+                    new_gen = snap.new_generation_id,
+                    segments = snap.segments.len(),
+                    "Hard replay generation boundary established"
+                );
+            } else {
+                // Failed/empty cut: force an IDR so the active generation stays healthy.
+                *need_idr = true;
+            }
+            let _ = req.reply_tx.send(cut_res);
+        };
+
     while !stop_flag.load(Ordering::Relaxed) {
+        if let Ok(req) = cut_rx.try_recv() {
+            handle_boundary_cut(
+                req,
+                &mut seg_writer,
+                &seg_path,
+                seg_id,
+                &mut seg_gen,
+                seg_start_pts,
+                &mut seg_end_pts,
+                &mut seg_bytes,
+                &mut need_idr,
+                &mut audio_min_pts_100ns,
+                &mut deferred_audio,
+            );
+        }
+
+        // Write deferred + newly arrived audio packets strictly inside the active generation.
+        while let Some(pkt) = deferred_audio.pop_front() {
+            if pkt.pts_100ns < audio_min_pts_100ns {
+                continue;
+            }
+            if let Some(w) = seg_writer.as_mut() {
+                if let Ok(n) = write_seg_audio(w, &pkt) {
+                    seg_bytes += n as u64;
+                    seg_end_pts = seg_end_pts.max(pkt.pts_100ns);
+                }
+            } else {
+                deferred_audio.push_front(pkt);
+                break;
+            }
+        }
         while let Ok(pkt) = audio_rx.try_recv() {
+            if pkt.pts_100ns < audio_min_pts_100ns {
+                continue;
+            }
             if let Some(w) = seg_writer.as_mut() {
                 if let Ok(n) = write_seg_audio(w, &pkt) {
                     seg_bytes += n as u64;
@@ -451,12 +767,13 @@ fn run_replay_loop(
                     &mut seg_writer,
                     &seg_path,
                     seg_id,
+                    seg_gen,
                     seg_start_pts,
                     seg_end_pts,
                     seg_bytes,
                 );
                 seg_id += 1;
-                seg_path = buffer_dir.join(format!("seg_{seg_id:08}.fvseg"));
+                seg_path = buffer_dir.join(format!("seg_g{seg_gen:04}_{seg_id:08}.fvseg"));
                 if let Ok(file) = File::create(&seg_path) {
                     let mut w = BufWriter::with_capacity(128 * 1024, file);
                     let _ = w.write_all(SEG_MAGIC);
@@ -490,6 +807,7 @@ fn run_replay_loop(
         &mut seg_writer,
         &seg_path,
         seg_id,
+        seg_gen,
         seg_start_pts,
         seg_end_pts,
         seg_bytes,
@@ -519,22 +837,27 @@ fn write_seg_audio(w: &mut BufWriter<File>, pkt: &AudioPacket) -> std::io::Resul
     Ok(1 + 1 + 8 + 4 + pkt.data.len())
 }
 
-/// Remuxes an immutable snapshot of segments into a finalized output container.
-/// Strictly starts at the first IDR keyframe inside `[cutoff_pts ..= end_pts]` (or the
-/// earliest keyframe of the snapshot if none starts strictly after `cutoff_pts`),
-/// stops at `end_pts`, and rebases all video/audio timestamps cleanly to `0`.
+/// Remuxes an immutable snapshot of segments belonging to a single generation into a finalized
+/// output container. Strictly starts at the first IDR keyframe (`rel_pts == 0`), discards any
+/// pre-keyframe/post-boundary audio, and returns the exact written duration in seconds.
 fn remux_segments(
     segments: &[SegmentMeta],
+    expected_generation_id: u64,
     _cutoff_pts: u64,
     end_pts: u64,
     out_path: &Path,
     config: MuxConfig,
-) -> Result<()> {
+) -> Result<f64> {
     let mut muxer = create_muxer(out_path, config)?;
     let mut base_pts: Option<u64> = None;
+    let mut last_rel_pts: u64 = 0;
     let mut saw_keyframe = false;
+    let mut video_frames_written = 0u64;
 
     for seg in segments {
+        if seg.generation_id != expected_generation_id {
+            continue;
+        }
         let Ok(file) = File::open(&seg.file.path) else {
             continue;
         };
@@ -565,7 +888,7 @@ fn remux_segments(
             if tag == TAG_VIDEO {
                 let is_kf = flag != 0;
                 if !saw_keyframe {
-                    // Always start cleanly at the first IDR keyframe in the snapshotted window.
+                    // Always start cleanly at the first IDR keyframe of the generation snapshot.
                     if !is_kf {
                         continue;
                     }
@@ -573,6 +896,8 @@ fn remux_segments(
                     base_pts = Some(pts);
                 }
                 let rel_pts = pts.saturating_sub(base_pts.unwrap_or(pts));
+                last_rel_pts = last_rel_pts.max(rel_pts);
+                video_frames_written += 1;
                 let _ = muxer.write_video(&VideoPacket {
                     data,
                     pts_100ns: rel_pts,
@@ -585,6 +910,7 @@ fn remux_segments(
                     continue;
                 }
                 let rel_pts = pts.saturating_sub(base);
+                last_rel_pts = last_rel_pts.max(rel_pts);
                 let _ = muxer.write_audio(&AudioPacket {
                     track_index: flag as usize,
                     data,
@@ -594,8 +920,14 @@ fn remux_segments(
         }
     }
 
+    if video_frames_written == 0 {
+        drop(muxer);
+        let _ = fs::remove_file(out_path);
+        return Err(FrameVaultError::ReplayUnavailable);
+    }
+
     muxer.finalize()?;
-    Ok(())
+    Ok(last_rel_pts as f64 / 10_000_000.0)
 }
 
 pub fn cleanup_stale_segments(dir: &Path) {
@@ -614,20 +946,52 @@ pub fn cleanup_stale_segments(dir: &Path) {
 mod tests {
     use super::*;
 
-    fn write_test_segment(path: &Path, start_pts: u64, marker: u8) {
+    fn test_sps_pps() -> Vec<u8> {
+        vec![0, 0, 0, 1, 0x67, 0x64, 0, 0x20, 0, 0, 0, 1, 0x68, 0xEE]
+    }
+
+    fn write_test_segment(path: &Path, start_pts: u64, end_pts: u64, marker: u8) {
         let file = File::create(path).unwrap();
         let mut w = BufWriter::new(file);
         w.write_all(SEG_MAGIC).unwrap();
         let payload = vec![0, 0, 0, 1, 0x65, marker, marker, marker];
         write_seg_video(&mut w, &payload, start_pts, true).unwrap();
-        write_seg_video(
-            &mut w,
-            &[0, 0, 0, 1, 0x41, marker],
-            start_pts + 10_000_000,
-            false,
-        )
-        .unwrap();
+        write_seg_video(&mut w, &[0, 0, 0, 1, 0x41, marker], end_pts, false).unwrap();
         w.flush().unwrap();
+    }
+
+    fn make_state() -> ReplayBufferState {
+        let mut st = ReplayBufferState::new(VideoCodec::H264, 60);
+        st.width = 1280;
+        st.height = 720;
+        st.video_codec_config = test_sps_pps();
+        st
+    }
+
+    fn push_test_seg(
+        st: &mut ReplayBufferState,
+        dir: &Path,
+        id: u64,
+        start_s: u64,
+        end_s: u64,
+        marker: u8,
+        max_buf_100ns: u64,
+    ) {
+        let p = dir.join(format!("seg_g{}_{id:08}.fvseg", st.generation_id));
+        let start_pts = start_s * 10_000_000;
+        let end_pts = end_s * 10_000_000;
+        write_test_segment(&p, start_pts, end_pts, marker);
+        st.push_segment(
+            SegmentMeta {
+                id,
+                generation_id: st.generation_id,
+                file: Arc::new(SegmentFile { path: p }),
+                start_pts_100ns: start_pts,
+                end_pts_100ns: end_pts,
+                size_bytes: 64,
+            },
+            max_buf_100ns,
+        );
     }
 
     #[test]
@@ -643,6 +1007,7 @@ mod tests {
             let end = start + SEGMENT_DURATION_SEC * 10_000_000;
             queue.push_back(SegmentMeta {
                 id,
+                generation_id: 1,
                 file: Arc::new(SegmentFile {
                     path: dir.join(format!("seg_{id:08}.fvseg")),
                 }),
@@ -658,75 +1023,228 @@ mod tests {
     }
 
     #[test]
-    fn consecutive_saves_after_window_do_not_overlap() {
-        let dir = std::env::temp_dir().join("framevault_replay_overlap_test");
+    fn scenario_a_and_b_hard_boundary_with_five_minute_window() {
+        let dir = std::env::temp_dir().join("framevault_replay_hard_boundary_test");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
-        let mut queue: VecDeque<SegmentMeta> = VecDeque::new();
-        let window_100ns = 10 * 10_000_000; // 10s rolling window
-        let max_buf = (10 + SEGMENT_DURATION_SEC) * 10_000_000;
+        let mut st = make_state();
+        let window_100ns = 300 * 10_000_000; // 5-minute configured window
+        let max_buf = (300 + SEGMENT_DURATION_SEC) * 10_000_000;
 
-        // Batch A: markers 0xAA at t=0s and t=5s
-        for (id, t_sec) in [(1u64, 0u64), (2, 5)] {
-            let p = dir.join(format!("seg_{id:08}.fvseg"));
-            write_test_segment(&p, t_sec * 10_000_000, 0xAA);
-            queue.push_back(SegmentMeta {
-                id,
-                file: Arc::new(SegmentFile { path: p }),
-                start_pts_100ns: t_sec * 10_000_000,
-                end_pts_100ns: (t_sec + 5) * 10_000_000,
-                size_bytes: 64,
-            });
-        }
+        // Generation 1: 0..60s footage (marker 0xAA)
+        push_test_seg(&mut st, &dir, 1, 0, 30, 0xAA, max_buf);
+        push_test_seg(&mut st, &dir, 2, 30, 60, 0xAA, max_buf);
+        let snap_a = st
+            .cut_generation_snapshot(60 * 10_000_000, window_100ns, ContainerFormat::Mp4)
+            .unwrap();
+        assert_eq!(snap_a.generation_id, 1);
+        assert_eq!(snap_a.new_generation_id, 2);
+        assert_eq!(st.generation_id, 2);
+        assert!(st.segments.is_empty());
 
-        let end_a = queue.back().unwrap().end_pts_100ns;
-        let snap_a =
-            snapshot_segments_for_window(&queue, end_a.saturating_sub(window_100ns), end_a);
         let out_a = dir.join("replay_A.mp4");
-        remux_segments(
-            &snap_a,
-            end_a.saturating_sub(window_100ns),
-            end_a,
+        let dur_a = remux_segments(
+            &snap_a.segments,
+            snap_a.generation_id,
+            snap_a.cutoff_pts,
+            snap_a.end_pts,
             &out_a,
-            MuxConfig {
-                format: ContainerFormat::Mp4,
-                codec: VideoCodec::H264,
-                width: 1280,
-                height: 720,
-                fps_num: 60,
-                fps_den: 1,
-                video_codec_config: vec![0, 0, 0, 1, 0x67, 0x64, 0, 0x20, 0, 0, 0, 1, 0x68, 0xEE],
-                audio_tracks: Vec::new(),
-            },
+            snap_a.mux_config,
         )
         .unwrap();
         let bytes_a = fs::read(&out_a).unwrap();
         assert!(bytes_a.windows(3).any(|w| w == [0xAA, 0xAA, 0xAA]));
+        assert!((dur_a - 60.0).abs() < 0.1);
 
-        // Advance well past the rolling window: Batch B markers 0xBB at t=20s and t=25s
-        for (id, t_sec) in [(3u64, 20u64), (4, 25)] {
-            let p = dir.join(format!("seg_{id:08}.fvseg"));
-            write_test_segment(&p, t_sec * 10_000_000, 0xBB);
-            queue.push_back(SegmentMeta {
-                id,
-                file: Arc::new(SegmentFile { path: p }),
-                start_pts_100ns: t_sec * 10_000_000,
-                end_pts_100ns: (t_sec + 5) * 10_000_000,
-                size_bytes: 64,
-            });
-            prune_expired_segments(&mut queue, max_buf);
-        }
-
-        let end_b = queue.back().unwrap().end_pts_100ns;
-        let snap_b =
-            snapshot_segments_for_window(&queue, end_b.saturating_sub(window_100ns), end_b);
+        // Scenario B: Only 10s elapsed since Save A inside a 5-minute configured window!
+        push_test_seg(&mut st, &dir, 3, 60, 70, 0xBB, max_buf);
+        let snap_b = st
+            .cut_generation_snapshot(70 * 10_000_000, window_100ns, ContainerFormat::Mp4)
+            .unwrap();
+        assert_eq!(snap_b.generation_id, 2);
+        assert_eq!(snap_b.new_generation_id, 3);
         let out_b = dir.join("replay_B.mp4");
-        remux_segments(
-            &snap_b,
-            end_b.saturating_sub(window_100ns),
-            end_b,
+        let dur_b = remux_segments(
+            &snap_b.segments,
+            snap_b.generation_id,
+            snap_b.cutoff_pts,
+            snap_b.end_pts,
             &out_b,
+            snap_b.mux_config,
+        )
+        .unwrap();
+        let bytes_b = fs::read(&out_b).unwrap();
+        assert!(bytes_b.windows(3).any(|w| w == [0xBB, 0xBB, 0xBB]));
+        assert!(
+            !bytes_b.windows(3).any(|w| w == [0xAA, 0xAA, 0xAA]),
+            "Replay B leaked footage across hard boundary from Replay A!"
+        );
+        assert!(
+            (dur_b - 10.0).abs() < 0.1,
+            "Replay B should be ~10s, got {dur_b}"
+        );
+        assert_eq!(fs::read(&out_a).unwrap(), bytes_a);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scenario_c_immediate_back_to_back_save_returns_unavailable() {
+        let dir = std::env::temp_dir().join("framevault_replay_immediate_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut st = make_state();
+        let window_100ns = 30 * 10_000_000;
+        let max_buf = 35 * 10_000_000;
+
+        push_test_seg(&mut st, &dir, 1, 0, 5, 0xDD, max_buf);
+        let snap_a = st
+            .cut_generation_snapshot(5 * 10_000_000, window_100ns, ContainerFormat::Mp4)
+            .unwrap();
+        assert_eq!(snap_a.new_generation_id, 2);
+
+        // Immediately save again with zero new segments in generation 2.
+        let res_b = st.cut_generation_snapshot(5 * 10_000_000, window_100ns, ContainerFormat::Mp4);
+        assert!(matches!(res_b, Err(FrameVaultError::ReplayUnavailable)));
+        // Generation must NOT advance on an empty/unavailable save.
+        assert_eq!(st.generation_id, 2);
+        drop(snap_a);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scenario_d_async_snapshot_stays_valid_while_new_generation_saves() {
+        let dir = std::env::temp_dir().join("framevault_replay_concurrent_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut st = make_state();
+        let window_100ns = 60 * 10_000_000;
+        let max_buf = 65 * 10_000_000;
+
+        push_test_seg(&mut st, &dir, 1, 0, 10, 0x11, max_buf);
+        let snap_a = st
+            .cut_generation_snapshot(10 * 10_000_000, window_100ns, ContainerFormat::Mp4)
+            .unwrap();
+
+        // Start finalizing A on a background thread while generation 2 captures and saves B.
+        let out_a = dir.join("async_A.mp4");
+        let out_a_clone = out_a.clone();
+        let handle_a = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            remux_segments(
+                &snap_a.segments,
+                snap_a.generation_id,
+                snap_a.cutoff_pts,
+                snap_a.end_pts,
+                &out_a_clone,
+                snap_a.mux_config,
+            )
+            .unwrap()
+        });
+
+        push_test_seg(&mut st, &dir, 2, 10, 18, 0x22, max_buf);
+        let snap_b = st
+            .cut_generation_snapshot(18 * 10_000_000, window_100ns, ContainerFormat::Mp4)
+            .unwrap();
+        let out_b = dir.join("async_B.mp4");
+        remux_segments(
+            &snap_b.segments,
+            snap_b.generation_id,
+            snap_b.cutoff_pts,
+            snap_b.end_pts,
+            &out_b,
+            snap_b.mux_config,
+        )
+        .unwrap();
+
+        handle_a.join().unwrap();
+        let bytes_a = fs::read(&out_a).unwrap();
+        let bytes_b = fs::read(&out_b).unwrap();
+        assert!(bytes_a.windows(3).any(|w| w == [0x11, 0x11, 0x11]));
+        assert!(!bytes_a.windows(3).any(|w| w == [0x22, 0x22, 0x22]));
+        assert!(bytes_b.windows(3).any(|w| w == [0x22, 0x22, 0x22]));
+        assert!(!bytes_b.windows(3).any(|w| w == [0x11, 0x11, 0x11]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scenario_e_failed_preflight_preserves_active_buffer() {
+        let dir = std::env::temp_dir().join("framevault_replay_preflight_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // A regular file where a directory is expected must fail preflight validation.
+        let blocker = dir.join("not_a_dir");
+        fs::write(&blocker, b"block").unwrap();
+        assert!(preflight_output_dir(&blocker).is_err());
+
+        // Active buffer remains completely intact for a subsequent valid save.
+        let mut st = make_state();
+        push_test_seg(&mut st, &dir, 1, 0, 5, 0x55, 35 * 10_000_000);
+        assert_eq!(st.generation_id, 1);
+        assert_eq!(st.segments.len(), 1);
+        let snap = st
+            .cut_generation_snapshot(5 * 10_000_000, 30 * 10_000_000, ContainerFormat::Mp4)
+            .unwrap();
+        assert_eq!(snap.generation_id, 1);
+        assert_eq!(st.generation_id, 2);
+        drop(snap);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scenario_f_audio_and_video_obey_generation_boundary() {
+        let dir = std::env::temp_dir().join("framevault_replay_av_boundary_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let seg_path = dir.join("seg_g2_00000001.fvseg");
+        let file = File::create(&seg_path).unwrap();
+        let mut w = BufWriter::new(file);
+        w.write_all(SEG_MAGIC).unwrap();
+        // Pre-keyframe audio + non-keyframe video must be dropped cleanly.
+        write_seg_audio(
+            &mut w,
+            &AudioPacket {
+                track_index: 0,
+                data: vec![0xDE, 0xAD],
+                pts_100ns: 100_000,
+            },
+        )
+        .unwrap();
+        write_seg_video(&mut w, &[0, 0, 0, 1, 0x41, 0x00], 200_000, false).unwrap();
+        // First IDR keyframe of generation 2 at t=1.0s
+        write_seg_video(&mut w, &[0, 0, 0, 1, 0x65, 0x77], 10_000_000, true).unwrap();
+        // Post-IDR audio at t=1.5s
+        write_seg_audio(
+            &mut w,
+            &AudioPacket {
+                track_index: 0,
+                data: vec![0xBE, 0xEF],
+                pts_100ns: 15_000_000,
+            },
+        )
+        .unwrap();
+        write_seg_video(&mut w, &[0, 0, 0, 1, 0x41, 0x78], 20_000_000, false).unwrap();
+        w.flush().unwrap();
+
+        let seg = SegmentMeta {
+            id: 1,
+            generation_id: 2,
+            file: Arc::new(SegmentFile { path: seg_path }),
+            start_pts_100ns: 10_000_000,
+            end_pts_100ns: 20_000_000,
+            size_bytes: 64,
+        };
+        let out = dir.join("av_gen2.mp4");
+        let dur = remux_segments(
+            &[seg],
+            2,
+            10_000_000,
+            20_000_000,
+            &out,
             MuxConfig {
                 format: ContainerFormat::Mp4,
                 codec: VideoCodec::H264,
@@ -734,18 +1252,20 @@ mod tests {
                 height: 720,
                 fps_num: 60,
                 fps_den: 1,
-                video_codec_config: vec![0, 0, 0, 1, 0x67, 0x64, 0, 0x20, 0, 0, 0, 1, 0x68, 0xEE],
-                audio_tracks: Vec::new(),
+                video_codec_config: test_sps_pps(),
+                audio_tracks: vec![AudioTrackConfig {
+                    name: "System Audio".into(),
+                    sample_rate: 48000,
+                    channels: 2,
+                    audio_specific_config: vec![0x11, 0x90],
+                }],
             },
         )
         .unwrap();
-
-        let bytes_b = fs::read(&out_b).unwrap();
-        assert!(bytes_b.windows(3).any(|w| w == [0xBB, 0xBB, 0xBB]));
-        // Replay B MUST NOT contain Replay A's old 0xAA footage!
-        assert!(!bytes_b.windows(3).any(|w| w == [0xAA, 0xAA, 0xAA]));
-        // Replay A remains completely unchanged.
-        assert_eq!(fs::read(&out_a).unwrap(), bytes_a);
+        assert!((dur - 1.0).abs() < 0.01);
+        let bytes = fs::read(&out).unwrap();
+        assert!(!bytes.windows(2).any(|w| w == [0xDE, 0xAD]));
+        assert!(bytes.windows(2).any(|w| w == [0xBE, 0xEF]));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -755,10 +1275,11 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let seg_path = dir.join("seg_00000001.fvseg");
-        write_test_segment(&seg_path, 0, 0xCC);
+        write_test_segment(&seg_path, 0, 50_000_000, 0xCC);
 
         let seg = SegmentMeta {
             id: 1,
+            generation_id: 1,
             file: Arc::new(SegmentFile {
                 path: seg_path.clone(),
             }),
@@ -767,7 +1288,7 @@ mod tests {
             size_bytes: 32,
         };
         let active_save_clone = seg.clone();
-        // Simulate background pruning dropping the queue entry.
+        // Simulate background pruning or epoch drain dropping the queue entry.
         drop(seg);
         assert!(seg_path.exists(), "Segment deleted while save held Arc!");
         // Once the save completes and releases its Arc, temp file is cleaned up.

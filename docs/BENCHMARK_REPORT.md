@@ -49,3 +49,15 @@ Verified `GpuMonitor` (dynamically loaded `nvml.dll` + PDH `\GPU Engine(*engtype
 | **Instant Replay (5s 1080p60 HEVC)** | `222.42 MB` | `0.36%` | `4%` (`SMI 1.0%`) | `57%` (`SMI 48.4%`) | `0.6%` (`0.3%` FV) | `693 / 8188 MB` | `294` (`0` dropped) |
 
 *Note: NVENC readings included a concurrent background Instant Replay instance already running on the PC during the benchmark.*
+
+---
+
+## Hard Replay-Boundary & DPI Notification Build Benchmark (2026-12-20)
+
+Measured via `.\target\release\framevault.exe --benchmark`:
+
+| Mode | Process RAM | Process CPU | NVML GPU Total | NVML NVENC | PDH 3D (Total / FV) | VRAM Used / Total | Frames (Dropped) |
+|---|---|---|---|---|---|---|---|
+| **Idle** | `46.11 MB` | `0.33%` | `1%` | `6%` | `94.9%` (`0.0%` FV) | `671 / 8188 MB` | — |
+| **Recording (5s 1080p60 HEVC)** | `176.41 MB` | `0.43%` | `23%` (`SMI 20.6%`) | `48%` (`SMI 36.6%`) | `29.7%` (`20.0%` FV) | `738 / 8188 MB` | `305` (`0` dropped, `58.3 FPS`) |
+| **Instant Replay (5s 1080p60 HEVC)** | `223.18 MB` | `0.43%` | `41%` (`SMI 17.4%`) | `36%` (`SMI 35.0%`) | `31.4%` (`19.5%` FV) | — | `291` (`0` dropped) |

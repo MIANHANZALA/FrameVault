@@ -372,9 +372,13 @@ fn run_self_test() {
         }
     }
 
-    // 8. Instant Replay consecutive saves test (buffer 6s -> Save A -> wait 7s -> Save B)
+    // 8. Instant Replay HARD BOUNDARY hardware tests (300s / 5-min configured duration)
+    //    A: buffer ~6s -> Save A (MP4)
+    //    B: immediate Save B right after A -> MUST return ReplayUnavailable (no stale footage)
+    //    C: wait ~10s -> Save C (MP4) -> MUST be ~10s, distinct from A, A unchanged, gen advanced
+    //    D: async save while capture continues -> wait ~6s -> Save D (MKV)
     cfg.replay.enabled = true;
-    cfg.replay.duration_sec = 5;
+    cfg.replay.duration_sec = 300;
     cfg.replay.resolution = settings::ResolutionPreset::P1080;
     cfg.replay.fps = settings::FpsPreset::F60;
     cfg.replay.bitrate_mbps = 12;
@@ -382,50 +386,132 @@ fn run_self_test() {
     match replay::ReplayEngine::start(&cfg, controls) {
         Ok(engine) => {
             std::thread::sleep(Duration::from_secs(6));
-            let path_a = engine.save_replay(&test_dir, settings::ContainerFormat::Mp4);
+            let res_a = engine.save_replay(&test_dir, settings::ContainerFormat::Mp4);
             let mut size_a_before = 0u64;
-            match &path_a {
-                Ok(p) => {
-                    size_a_before = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+            match &res_a {
+                Ok(info) => {
+                    size_a_before = std::fs::metadata(&info.path).map(|m| m.len()).unwrap_or(0);
                     println!(
-                        "[OK] Instant Replay A saved: {} ({size_a_before} bytes)",
-                        p.display()
+                        "[OK] Replay A saved: {} | gen {}->{} | dur={:.2}s | {size_a_before} bytes",
+                        info.path.display(),
+                        info.generation_id,
+                        info.new_generation_id,
+                        info.duration_sec
                     );
                 }
-                Err(e) => println!("[FAIL] Instant Replay A save failed: {e}"),
+                Err(e) => println!("[FAIL] Replay A save failed: {e}"),
             }
 
-            std::thread::sleep(Duration::from_secs(7));
-            let path_b = engine.save_replay(&test_dir, settings::ContainerFormat::Mp4);
-            match (&path_a, &path_b) {
-                (Ok(pa), Ok(pb)) => {
-                    let size_a_after = std::fs::metadata(pa).map(|m| m.len()).unwrap_or(0);
-                    let size_b = std::fs::metadata(pb).map(|m| m.len()).unwrap_or(0);
-                    let distinct = pa != pb;
-                    let a_unchanged = size_a_before == size_a_after;
+            // Immediate back-to-back Save B: must NOT leak old footage across boundary.
+            match engine.save_replay(&test_dir, settings::ContainerFormat::Mp4) {
+                Err(error::FrameVaultError::ReplayUnavailable) => {
                     println!(
-                        "[OK] Instant Replay B saved: {} ({size_b} bytes) | distinct={distinct} | A_unchanged={a_unchanged}",
-                        pb.display()
+                        "[OK] Replay B immediate save cleanly rejected (ReplayUnavailable, gen={})",
+                        engine.generation_id()
                     );
-                    if let Ok(va) = storage::verify::verify_media_file(pa) {
+                }
+                Ok(info) => println!(
+                    "[FAIL] Replay B immediate save unexpectedly succeeded: {} (dur={:.2}s)",
+                    info.path.display(),
+                    info.duration_sec
+                ),
+                Err(e) => println!("[FAIL] Replay B returned unexpected error: {e}"),
+            }
+
+            // Scenario B: wait ~10s inside a 300s (5-min) configured window -> Save C.
+            std::thread::sleep(Duration::from_secs(10));
+            let res_c = engine.save_replay(&test_dir, settings::ContainerFormat::Mp4);
+            match (&res_a, &res_c) {
+                (Ok(ia), Ok(ic)) => {
+                    let size_a_after = std::fs::metadata(&ia.path).map(|m| m.len()).unwrap_or(0);
+                    let size_c = std::fs::metadata(&ic.path).map(|m| m.len()).unwrap_or(0);
+                    let distinct = ia.path != ic.path;
+                    let a_unchanged = size_a_before == size_a_after;
+                    let gen_advanced = ic.generation_id == ia.new_generation_id;
+                    println!(
+                        "[OK] Replay C saved: {} | gen {}->{} | dur={:.2}s | {size_c} bytes | distinct={distinct} | A_unchanged={a_unchanged} | gen_advanced={gen_advanced}",
+                        ic.path.display(),
+                        ic.generation_id,
+                        ic.new_generation_id,
+                        ic.duration_sec
+                    );
+                    if let Ok(va) = storage::verify::verify_media_file(&ia.path) {
                         println!(
                             "[OK] Playback verify (Replay A): {}x{}, video={}, audio={}",
                             va.width, va.height, va.samples_read, va.audio_samples_read
                         );
                     }
-                    if let Ok(vb) = storage::verify::verify_media_file(pb) {
+                    if let Ok(vc) = storage::verify::verify_media_file(&ic.path) {
                         println!(
-                            "[OK] Playback verify (Replay B): {}x{}, video={}, audio={}",
-                            vb.width, vb.height, vb.samples_read, vb.audio_samples_read
+                            "[OK] Playback verify (Replay C): {}x{}, video={}, audio={}",
+                            vc.width, vc.height, vc.samples_read, vc.audio_samples_read
                         );
                     }
                 }
-                (_, Err(e)) => println!("[FAIL] Instant Replay B save failed: {e}"),
+                (_, Err(e)) => println!("[FAIL] Replay C save failed: {e}"),
                 _ => {}
             }
+
+            // Scenario D: async save while capture continues into the next generation.
+            std::thread::sleep(Duration::from_secs(6));
+            let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+            match engine.save_replay_async(&test_dir, settings::ContainerFormat::Mkv, move |r| {
+                let _ = done_tx.send(r);
+            }) {
+                Ok(new_gen) => {
+                    println!("[OK] Replay D async cut returned immediately (new_gen={new_gen})");
+                    match done_rx.recv_timeout(Duration::from_secs(10)) {
+                        Ok(Ok(id)) => {
+                            let sz = std::fs::metadata(&id.path).map(|m| m.len()).unwrap_or(0);
+                            println!(
+                                "[OK] Replay D async finalized: {} | gen {}->{} | dur={:.2}s | {sz} bytes",
+                                id.path.display(),
+                                id.generation_id,
+                                id.new_generation_id,
+                                id.duration_sec
+                            );
+                        }
+                        Ok(Err(e)) => println!("[FAIL] Replay D async finalize failed: {e}"),
+                        Err(_) => println!("[FAIL] Replay D async finalize timed out"),
+                    }
+                }
+                Err(e) => println!("[FAIL] Replay D async cut failed: {e}"),
+            }
+
             engine.stop();
         }
         Err(e) => println!("[FAIL] Instant Replay start failed: {e}"),
+    }
+
+    // 9. Notification popup geometry verification against real monitor work area & DPI
+    ui::notify::show_notification(
+        ui::notify::NotifyKind::Success,
+        "Instant Replay Saved",
+        "FrameVault_Replay_2026-12-20_23-59-59_001.mp4 — New replay buffer started",
+    );
+    std::thread::sleep(Duration::from_millis(350));
+    match ui::notify::verify_current_toast_geometry() {
+        Some((wr, work, dpi)) => {
+            let inside = wr.left >= work.left
+                && wr.top >= work.top
+                && wr.right <= work.right
+                && wr.bottom <= work.bottom;
+            let status = if inside { "OK" } else { "FAIL" };
+            println!(
+                "[{status}] Notification geometry: toast=({},{}..{},{}) size={}x{} | work=({},{}..{},{}) | dpi={dpi} | inside_work_area={inside}",
+                wr.left,
+                wr.top,
+                wr.right,
+                wr.bottom,
+                wr.right - wr.left,
+                wr.bottom - wr.top,
+                work.left,
+                work.top,
+                work.right,
+                work.bottom
+            );
+        }
+        None => println!("[FAIL] Notification geometry could not be queried"),
     }
 
     let _ = std::fs::remove_dir_all(&test_dir);

@@ -48,6 +48,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const TIMER_UI_REFRESH: usize = 1;
+const WM_REPLAY_SAVE_DONE: u32 = 0x8000 + 47;
 const RAIL_W: f32 = 224.0;
 const STATUS_H: f32 = 28.0;
 
@@ -161,6 +162,9 @@ struct AppUiState {
     edit_error: Option<String>,
     is_hidden: bool,
     force_exit: bool,
+    replay_done_rx:
+        crossbeam_channel::Receiver<crate::error::Result<crate::replay::SavedReplayInfo>>,
+    replay_done_tx: crossbeam_channel::Sender<crate::error::Result<crate::replay::SavedReplayInfo>>,
 }
 
 impl AppUiState {
@@ -194,6 +198,7 @@ impl AppUiState {
 
         let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32;
         let dpi_scale = dpi / 96.0;
+        let replay_done = crossbeam_channel::unbounded();
 
         let fmt_title = make_fmt("Segoe UI", 17.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
         let fmt_heading = make_fmt("Segoe UI", 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
@@ -232,6 +237,8 @@ impl AppUiState {
             edit_error: None,
             is_hidden: false,
             force_exit: false,
+            replay_done_rx: replay_done.1,
+            replay_done_tx: replay_done.0,
         })
     }
 
@@ -332,15 +339,29 @@ impl AppUiState {
                 }
             }
             Action::SaveReplay => {
-                self.engine.save_replay();
-                if let Some(err) = &self.engine.last_error {
-                    show_notification(NotifyKind::Error, "Instant Replay Failed", err.clone());
-                } else {
+                let tx = self.replay_done_tx.clone();
+                let hwnd_raw = self.hwnd.0 as isize;
+                let was_replay_enabled = self.engine.is_replay_running();
+                self.engine.save_replay_async(move |res| {
+                    let _ = tx.send(res);
+                    unsafe {
+                        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+                        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                            hwnd,
+                            WM_REPLAY_SAVE_DONE,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                });
+                if !was_replay_enabled {
                     show_notification(
-                        NotifyKind::Success,
-                        "Instant Replay Saved",
-                        self.engine.last_status.clone(),
+                        NotifyKind::Error,
+                        "Instant Replay Disabled",
+                        "Enable Instant Replay before saving a clip.",
                     );
+                } else if let Some(err) = self.engine.last_error.clone() {
+                    show_notification(NotifyKind::Error, "Instant Replay Failed", err);
                 }
             }
             Action::TakeScreenshot => {
@@ -2607,6 +2628,7 @@ impl AppUiState {
                     EditField::ReplayCustomW
                         | EditField::ReplayCustomH
                         | EditField::ReplayCustomFps
+                        | EditField::ReplayBitrate
                 );
                 self.commit_active_edit();
                 if is_replay && self.edit_error.is_none() {
@@ -3188,6 +3210,37 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 if !state.is_hidden {
                     state.invalidate();
                 }
+            }
+            LRESULT(0)
+        }
+        WM_REPLAY_SAVE_DONE => {
+            while let Ok(res) = state.replay_done_rx.try_recv() {
+                match &res {
+                    Ok(info) => {
+                        let name = info
+                            .path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("replay");
+                        show_notification(
+                            NotifyKind::Success,
+                            "Instant Replay Saved",
+                            format!("{name} — New replay buffer started"),
+                        );
+                    }
+                    Err(e) => {
+                        show_notification(
+                            NotifyKind::Error,
+                            "Instant Replay Failed",
+                            e.to_string(),
+                        );
+                    }
+                }
+                state.engine.on_replay_save_finished(res);
+            }
+            state.update_tray_tooltip();
+            if !state.is_hidden {
+                state.invalidate();
             }
             LRESULT(0)
         }

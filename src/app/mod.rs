@@ -7,7 +7,7 @@ use crate::encoder::{detect_capabilities, NvencCapabilities};
 use crate::error::Result;
 use crate::performance::{GpuMonitor, GpuTelemetry, ProcessMetrics, ProcessSampler};
 use crate::recording::RecordingSession;
-use crate::replay::ReplayEngine;
+use crate::replay::{ReplayEngine, SavedReplayInfo};
 use crate::screenshot::capture_screenshot;
 use crate::settings::{replay_buffer_dir, AppSettings};
 use crate::storage::recent::{scan_recent_captures, RecentCapture};
@@ -233,12 +233,44 @@ impl EngineController {
         };
         let out_dir = PathBuf::from(&self.settings.recording.save_path);
         match engine.save_replay(&out_dir, self.settings.recording.format) {
-            Ok(path) => {
+            Ok(info) => self.on_replay_save_finished(Ok(info)),
+            Err(e) => self.on_replay_save_finished(Err(e)),
+        }
+    }
+
+    pub fn save_replay_async<F>(&mut self, on_complete: F)
+    where
+        F: FnOnce(Result<SavedReplayInfo>) + Send + 'static,
+    {
+        let Some(engine) = &self.replay else {
+            self.last_error = Some("Instant Replay is disabled".to_string());
+            self.last_status = "Instant Replay is disabled".to_string();
+            on_complete(Err(crate::error::FrameVaultError::ReplayUnavailable));
+            return;
+        };
+        let out_dir = PathBuf::from(&self.settings.recording.save_path);
+        match engine.save_replay_async(&out_dir, self.settings.recording.format, on_complete) {
+            Ok(new_gen) => {
                 self.last_error = None;
-                self.last_status = format!(
-                    "Saved replay {}",
-                    path.file_name().and_then(|s| s.to_str()).unwrap_or("")
-                );
+                self.last_status = format!("Saving replay… (Buffer #{new_gen} active)");
+            }
+            Err(e) => {
+                self.last_error = Some(e.to_string());
+                self.last_status = "Replay save failed".to_string();
+            }
+        }
+    }
+
+    pub fn on_replay_save_finished(&mut self, res: Result<SavedReplayInfo>) {
+        match res {
+            Ok(info) => {
+                let name = info
+                    .path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("replay");
+                self.last_error = None;
+                self.last_status = format!("Saved {name} (New buffer #{})", info.new_generation_id);
                 self.refresh_recent();
             }
             Err(e) => {
