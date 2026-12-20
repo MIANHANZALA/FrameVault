@@ -5,7 +5,7 @@ use crate::audio::{
 use crate::capture::{enumerate_displays, DisplayInfo};
 use crate::encoder::{detect_capabilities, NvencCapabilities};
 use crate::error::Result;
-use crate::performance::{ProcessMetrics, ProcessSampler};
+use crate::performance::{GpuMonitor, GpuTelemetry, ProcessMetrics, ProcessSampler};
 use crate::recording::RecordingSession;
 use crate::replay::ReplayEngine;
 use crate::screenshot::capture_screenshot;
@@ -31,6 +31,8 @@ pub struct EngineController {
     pub last_error: Option<String>,
     sampler: ProcessSampler,
     pub metrics: ProcessMetrics,
+    pub gpu_monitor: GpuMonitor,
+    pub gpu_telemetry: GpuTelemetry,
 }
 
 impl EngineController {
@@ -55,6 +57,10 @@ impl EngineController {
             30,
         );
 
+        let nv_luid = nvenc.as_ref().ok().map(|c| c.adapter_luid);
+        let gpu_monitor = GpuMonitor::start(nv_luid);
+        let gpu_telemetry = gpu_monitor.snapshot();
+
         let mut controller = Self {
             settings,
             displays,
@@ -69,6 +75,8 @@ impl EngineController {
             last_error: None,
             sampler: ProcessSampler::new(),
             metrics: ProcessMetrics::default(),
+            gpu_monitor,
+            gpu_telemetry,
         };
 
         if let Err(err) = &controller.nvenc {
@@ -102,6 +110,7 @@ impl EngineController {
 
     pub fn refresh_metrics(&mut self) {
         self.metrics = self.sampler.sample();
+        self.gpu_telemetry = self.gpu_monitor.snapshot();
     }
 
     pub fn refresh_recent(&mut self) {

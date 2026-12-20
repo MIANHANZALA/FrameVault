@@ -53,6 +53,13 @@ impl ResolutionPreset {
         }
     }
 
+    pub fn display_label(self, custom_w: u32, custom_h: u32) -> String {
+        match self {
+            Self::Custom => format!("{custom_w}×{custom_h}"),
+            other => other.label().to_string(),
+        }
+    }
+
     pub fn all() -> &'static [ResolutionPreset] {
         &[
             Self::Native,
@@ -506,6 +513,39 @@ impl AppSettings {
     }
 }
 
+pub fn validate_custom_resolution(
+    width: u32,
+    height: u32,
+    codec: VideoCodec,
+) -> Result<(u32, u32)> {
+    let max_w = if codec == VideoCodec::H264 {
+        4096
+    } else {
+        MAX_CUSTOM_WIDTH
+    };
+    let max_h = if codec == VideoCodec::H264 {
+        4096
+    } else {
+        MAX_CUSTOM_HEIGHT
+    };
+    if !(MIN_CUSTOM_DIM..=max_w).contains(&width) || !(MIN_CUSTOM_DIM..=max_h).contains(&height) {
+        return Err(FrameVaultError::InvalidSettings(format!(
+            "Custom resolution must be {MIN_CUSTOM_DIM}–{max_w} × {MIN_CUSTOM_DIM}–{max_h} for {}.",
+            codec.label()
+        )));
+    }
+    Ok((width & !1, height & !1))
+}
+
+pub fn validate_custom_fps(fps: u32) -> Result<u32> {
+    if !(MIN_FPS..=MAX_FPS).contains(&fps) {
+        return Err(FrameVaultError::InvalidSettings(format!(
+            "Custom FPS must be between {MIN_FPS} and {MAX_FPS}."
+        )));
+    }
+    Ok(fps)
+}
+
 fn validate_dimensions(w: u32, h: u32, label: &str) -> Result<()> {
     if !(MIN_CUSTOM_DIM..=MAX_CUSTOM_WIDTH).contains(&w)
         || !(MIN_CUSTOM_DIM..=MAX_CUSTOM_HEIGHT).contains(&h)
@@ -625,6 +665,50 @@ mod tests {
         assert_eq!(loaded.replay.duration_sec, 120);
         assert_eq!(loaded.replay.codec, VideoCodec::Av1);
         assert_eq!(loaded.recording.format, ContainerFormat::Mkv);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_resolution_and_fps_validation() {
+        assert_eq!(
+            validate_custom_resolution(1921, 1081, VideoCodec::Hevc).unwrap(),
+            (1920, 1080)
+        );
+        assert!(validate_custom_resolution(100, 720, VideoCodec::Hevc).is_err());
+        assert!(validate_custom_resolution(7680, 4320, VideoCodec::Hevc).is_ok());
+        assert!(validate_custom_resolution(5120, 2880, VideoCodec::H264).is_err());
+        assert_eq!(validate_custom_fps(90).unwrap(), 90);
+        assert!(validate_custom_fps(5).is_err());
+        assert!(validate_custom_fps(300).is_err());
+    }
+
+    #[test]
+    fn custom_values_persist_across_preset_switches() {
+        let dir = std::env::temp_dir().join("framevault_custom_persist_test");
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("settings.json");
+
+        let mut s = AppSettings::default();
+        s.replay.resolution = ResolutionPreset::Custom;
+        s.replay.custom_width = 1600;
+        s.replay.custom_height = 900;
+        s.replay.fps = FpsPreset::Custom;
+        s.replay.custom_fps = 75;
+        // Switch preset — stored custom values stay intact.
+        s.replay.resolution = ResolutionPreset::P1080;
+        s.replay.fps = FpsPreset::F60;
+        s.save_to(&path).unwrap();
+
+        let loaded = AppSettings::load_from(&path).unwrap();
+        assert_eq!(loaded.replay.resolution, ResolutionPreset::P1080);
+        assert_eq!(loaded.replay.custom_width, 1600);
+        assert_eq!(loaded.replay.custom_height, 900);
+        assert_eq!(loaded.replay.fps, FpsPreset::F60);
+        assert_eq!(loaded.replay.custom_fps, 75);
+        assert_eq!(
+            ResolutionPreset::Custom.display_label(1600, 900),
+            "1600×900"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

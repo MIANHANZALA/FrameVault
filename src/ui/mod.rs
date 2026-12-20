@@ -2,9 +2,10 @@ pub mod theme;
 
 use crate::app::EngineController;
 use crate::settings::{
-    format_duration_hms, format_duration_short, AudioTrackMode, ContainerFormat, FpsPreset,
-    ResolutionPreset, VideoCodec, MAX_RECORD_BITRATE_MBPS, MAX_REPLAY_BITRATE_MBPS,
-    MIN_RECORD_BITRATE_MBPS, MIN_REPLAY_BITRATE_MBPS, REPLAY_DURATION_PRESETS_SEC,
+    format_duration_hms, format_duration_short, validate_custom_fps, validate_custom_resolution,
+    AudioTrackMode, ContainerFormat, FpsPreset, ResolutionPreset, VideoCodec,
+    MAX_RECORD_BITRATE_MBPS, MAX_REPLAY_BITRATE_MBPS, MIN_RECORD_BITRATE_MBPS,
+    MIN_REPLAY_BITRATE_MBPS, REPLAY_DURATION_PRESETS_SEC,
 };
 use crate::shortcuts::{HotkeyAction, HotkeyManager};
 use crate::storage::recent::CaptureKind;
@@ -39,13 +40,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
     KillTimer, LoadCursorW, LoadIconW, PostQuitMessage, RegisterClassW, SetTimer, ShowWindow,
     TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, HICON, IDC_ARROW, IDI_APPLICATION,
-    MSG, SW_HIDE, SW_RESTORE, SW_SHOW, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_SYSKEYDOWN,
-    WM_TIMER, WS_OVERLAPPEDWINDOW,
+    MSG, SW_HIDE, SW_RESTORE, SW_SHOW, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_HOTKEY,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SIZE,
+    WM_SYSKEYDOWN, WM_TIMER, WS_OVERLAPPEDWINDOW,
 };
 
 const TIMER_UI_REFRESH: usize = 1;
-const RAIL_W: f32 = 204.0;
+const RAIL_W: f32 = 224.0;
 const STATUS_H: f32 = 28.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +64,16 @@ enum RecentFilter {
     Recording,
     Replay,
     Screenshot,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditField {
+    ReplayCustomW,
+    ReplayCustomH,
+    ReplayCustomFps,
+    RecCustomW,
+    RecCustomH,
+    RecCustomFps,
 }
 
 #[derive(Debug, Clone)]
@@ -86,6 +97,7 @@ enum Action {
     SetReplayDuration(u32),
     SetReplayResolution(ResolutionPreset),
     SetReplayFps(FpsPreset),
+    AdjustReplayCustomFps(i32),
     AdjustReplayBitrate(i32),
     SetReplayCodec(VideoCodec),
     SetReplayAudioTrack(AudioTrackMode),
@@ -94,9 +106,12 @@ enum Action {
     CycleReplayAudioBitrate,
     SetRecResolution(ResolutionPreset),
     SetRecFps(FpsPreset),
+    AdjustRecCustomFps(i32),
     AdjustRecBitrate(i32),
     SetRecCodec(VideoCodec),
     SetRecFormat(ContainerFormat),
+    FocusEdit(EditField),
+    ApplyCustomInputs(bool), // true = replay, false = recording
     BrowseRecPath,
     OpenRecPath,
     ToggleStartWithWindows,
@@ -137,6 +152,9 @@ struct AppUiState {
     height_dip: f32,
     dpi_scale: f32,
     listening_shortcut: Option<usize>,
+    active_edit: Option<EditField>,
+    edit_buf: String,
+    edit_error: Option<String>,
     is_hidden: bool,
     force_exit: bool,
 }
@@ -205,6 +223,9 @@ impl AppUiState {
             height_dip: 720.0,
             dpi_scale,
             listening_shortcut: None,
+            active_edit: None,
+            edit_buf: String::new(),
+            edit_error: None,
             is_hidden: false,
             force_exit: false,
         })
@@ -280,6 +301,8 @@ impl AppUiState {
             Action::SwitchView(v) => {
                 self.view = v;
                 self.listening_shortcut = None;
+                self.active_edit = None;
+                self.edit_error = None;
             }
             Action::ToggleRecording => self.engine.toggle_recording(),
             Action::SaveReplay => self.engine.save_replay(),
@@ -374,11 +397,32 @@ impl AppUiState {
             }
             Action::SetReplayResolution(r) => {
                 self.engine.settings.replay.resolution = r;
+                if r != ResolutionPreset::Custom
+                    && matches!(
+                        self.active_edit,
+                        Some(EditField::ReplayCustomW | EditField::ReplayCustomH)
+                    )
+                {
+                    self.active_edit = None;
+                }
+                self.edit_error = None;
                 let _ = self.engine.save_settings();
                 self.engine.restart_replay_if_enabled();
             }
             Action::SetReplayFps(f) => {
                 self.engine.settings.replay.fps = f;
+                if f != FpsPreset::Custom && self.active_edit == Some(EditField::ReplayCustomFps) {
+                    self.active_edit = None;
+                }
+                self.edit_error = None;
+                let _ = self.engine.save_settings();
+                self.engine.restart_replay_if_enabled();
+            }
+            Action::AdjustReplayCustomFps(delta) => {
+                let v =
+                    (self.engine.settings.replay.custom_fps as i32 + delta).clamp(15, 240) as u32;
+                self.engine.settings.replay.custom_fps = v;
+                self.edit_error = None;
                 let _ = self.engine.save_settings();
                 self.engine.restart_replay_if_enabled();
             }
@@ -426,11 +470,44 @@ impl AppUiState {
             }
             Action::SetRecResolution(r) => {
                 self.engine.settings.recording.resolution = r;
+                if r != ResolutionPreset::Custom
+                    && matches!(
+                        self.active_edit,
+                        Some(EditField::RecCustomW | EditField::RecCustomH)
+                    )
+                {
+                    self.active_edit = None;
+                }
+                self.edit_error = None;
                 let _ = self.engine.save_settings();
             }
             Action::SetRecFps(f) => {
                 self.engine.settings.recording.fps = f;
+                if f != FpsPreset::Custom && self.active_edit == Some(EditField::RecCustomFps) {
+                    self.active_edit = None;
+                }
+                self.edit_error = None;
                 let _ = self.engine.save_settings();
+            }
+            Action::AdjustRecCustomFps(delta) => {
+                let v = (self.engine.settings.recording.custom_fps as i32 + delta).clamp(15, 240)
+                    as u32;
+                self.engine.settings.recording.custom_fps = v;
+                self.edit_error = None;
+                let _ = self.engine.save_settings();
+            }
+            Action::FocusEdit(field) => {
+                self.commit_active_edit();
+                self.active_edit = Some(field);
+                self.edit_buf = self.field_current_text(field);
+                self.edit_error = None;
+                self.listening_shortcut = None;
+            }
+            Action::ApplyCustomInputs(is_replay) => {
+                self.commit_active_edit();
+                if is_replay && self.edit_error.is_none() {
+                    self.engine.restart_replay_if_enabled();
+                }
             }
             Action::AdjustRecBitrate(delta) => {
                 let v = (self.engine.settings.recording.bitrate_mbps as i32 + delta).clamp(
@@ -679,18 +756,27 @@ impl AppUiState {
             });
         }
 
-        // Rail footer
-        let fy = rail_h - 68.0;
+        // Rail footer — Compact System & NVIDIA GPU Telemetry Panel
+        let fy = rail_h - 176.0;
         fill_rect(rt, rect(12.0, fy, RAIL_W - 12.0, fy + 1.0), BORDER_SUBTLE);
-        let gpu_label = match &self.engine.nvenc {
-            Ok(c) => c.adapter_name.clone(),
-            Err(_) => "NVENC Unavailable".to_string(),
+        let gpu_tel = &self.engine.gpu_telemetry;
+        let stale = gpu_tel.is_stale();
+        let gpu_label = if gpu_tel.nvml_available {
+            gpu_tel.compact_name()
+        } else {
+            match &self.engine.nvenc {
+                Ok(c) => c
+                    .adapter_name
+                    .trim_start_matches("NVIDIA GeForce ")
+                    .to_string(),
+                Err(_) => "NVENC Unavailable".to_string(),
+            }
         };
         draw_text(
             rt,
             &self.fmt_small,
             &gpu_label,
-            rect(14.0, fy + 8.0, RAIL_W - 14.0, fy + 26.0),
+            rect(12.0, fy + 6.0, RAIL_W - 10.0, fy + 24.0),
             if self.engine.nvenc.is_ok() {
                 ACCENT
             } else {
@@ -698,22 +784,81 @@ impl AppUiState {
             },
             DWRITE_TEXT_ALIGNMENT_LEADING,
         );
-        draw_text(
-            rt,
-            &self.fmt_mono_sm,
-            &format!(
-                "RAM: {:.0} MB  ·  CPU: {:.1}%",
-                self.engine.metrics.working_set_mb, self.engine.metrics.cpu_percent
+
+        let fmt_pct = |v: Option<u32>| -> String {
+            if stale {
+                "N/A".to_string()
+            } else {
+                v.map(|x| format!("{x}%")).unwrap_or_else(|| "N/A".into())
+            }
+        };
+        let fmt_3d = |tot: Option<f64>, app: Option<f64>| -> String {
+            if stale {
+                return "N/A".to_string();
+            }
+            match (tot, app) {
+                (Some(t), Some(a)) => format!("{t:.0}% ({a:.0}% FV)"),
+                (Some(t), None) => format!("{t:.0}%"),
+                _ => "N/A".to_string(),
+            }
+        };
+        let fmt_vram = |used: Option<u64>, total: Option<u64>| -> String {
+            if stale {
+                return "N/A".to_string();
+            }
+            match (used, total) {
+                (Some(u), Some(t)) => {
+                    format!("{:.1}/{:.1} GB", u as f64 / 1024.0, t as f64 / 1024.0)
+                }
+                _ => "N/A".to_string(),
+            }
+        };
+
+        let rows = [
+            ("GPU Total", fmt_pct(gpu_tel.gpu_total_pct)),
+            (
+                "GPU 3D",
+                fmt_3d(gpu_tel.gpu_3d_total_pct, gpu_tel.gpu_3d_app_pct),
             ),
-            rect(14.0, fy + 26.0, RAIL_W - 14.0, fy + 44.0),
-            TEXT_SECONDARY,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-        );
+            ("NVENC", fmt_pct(gpu_tel.encode_pct)),
+            ("Decode", fmt_pct(gpu_tel.decode_pct)),
+            (
+                "VRAM",
+                fmt_vram(gpu_tel.vram_used_mb, gpu_tel.vram_total_mb),
+            ),
+            (
+                "CPU / RAM",
+                format!(
+                    "{:.1}% · {:.0} MB",
+                    self.engine.metrics.cpu_percent, self.engine.metrics.working_set_mb
+                ),
+            ),
+        ];
+        let mut ry = fy + 26.0;
+        for (lbl, val) in rows {
+            draw_text(
+                rt,
+                &self.fmt_small,
+                lbl,
+                rect(12.0, ry, 92.0, ry + 19.0),
+                TEXT_MUTED,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            );
+            draw_text(
+                rt,
+                &self.fmt_mono_sm,
+                &val,
+                rect(84.0, ry, RAIL_W - 12.0, ry + 19.0),
+                TEXT_SECONDARY,
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+            );
+            ry += 20.0;
+        }
         draw_text(
             rt,
             &self.fmt_mono_sm,
             "FrameVault v1.0.0",
-            rect(14.0, fy + 44.0, RAIL_W - 14.0, fy + 62.0),
+            rect(12.0, rail_h - 24.0, RAIL_W - 12.0, rail_h - 6.0),
             TEXT_MUTED,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         );
@@ -842,9 +987,13 @@ impl AppUiState {
         } else {
             "Start Recording"
         };
+        let rec_res_lbl = self.engine.settings.recording.resolution.display_label(
+            self.engine.settings.recording.custom_width,
+            self.engine.settings.recording.custom_height,
+        );
         let rec_meta = format!(
             "{} · {} FPS · {}",
-            self.engine.settings.recording.resolution.label(),
+            rec_res_lbl,
             self.engine
                 .settings
                 .recording
@@ -1132,7 +1281,10 @@ impl AppUiState {
             &self.fmt_body_bold,
             &format!(
                 "{} · {} FPS",
-                self.engine.settings.recording.resolution.label(),
+                self.engine.settings.recording.resolution.display_label(
+                    self.engine.settings.recording.custom_width,
+                    self.engine.settings.recording.custom_height
+                ),
                 self.engine
                     .settings
                     .recording
@@ -1473,6 +1625,9 @@ impl AppUiState {
                 }
             },
         );
+        if self.engine.settings.replay.resolution == ResolutionPreset::Custom {
+            cy = self.draw_custom_res_row(rt, x, cy, w, true);
+        }
 
         // FPS
         cy = self.draw_setting_row(
@@ -1502,6 +1657,9 @@ impl AppUiState {
                 }
             },
         );
+        if self.engine.settings.replay.fps == FpsPreset::Custom {
+            cy = self.draw_custom_fps_row(rt, x, cy, w, true);
+        }
 
         // Bitrate
         let rep_br = self.engine.settings.replay.bitrate_mbps;
@@ -1667,6 +1825,9 @@ impl AppUiState {
                 }
             },
         );
+        if self.engine.settings.recording.resolution == ResolutionPreset::Custom {
+            cy = self.draw_custom_res_row(rt, x, cy, w, false);
+        }
 
         cy = self.draw_setting_row(
             rt,
@@ -1695,6 +1856,9 @@ impl AppUiState {
                 }
             },
         );
+        if self.engine.settings.recording.fps == FpsPreset::Custom {
+            cy = self.draw_custom_fps_row(rt, x, cy, w, false);
+        }
 
         let br = self.engine.settings.recording.bitrate_mbps;
         let mb_min = self.engine.settings.estimated_recording_mb_per_min();
@@ -2190,7 +2354,10 @@ impl AppUiState {
             "{}   |   {}   |   {} · {} FPS · {} · {} Mbps",
             self.engine.last_status,
             disp,
-            self.engine.settings.recording.resolution.label(),
+            self.engine.settings.recording.resolution.display_label(
+                self.engine.settings.recording.custom_width,
+                self.engine.settings.recording.custom_height
+            ),
             self.engine
                 .settings
                 .recording
@@ -2228,6 +2395,333 @@ impl AppUiState {
             TEXT_MUTED,
             DWRITE_TEXT_ALIGNMENT_TRAILING,
         );
+    }
+
+    fn field_current_text(&self, field: EditField) -> String {
+        match field {
+            EditField::ReplayCustomW => self.engine.settings.replay.custom_width.to_string(),
+            EditField::ReplayCustomH => self.engine.settings.replay.custom_height.to_string(),
+            EditField::ReplayCustomFps => self.engine.settings.replay.custom_fps.to_string(),
+            EditField::RecCustomW => self.engine.settings.recording.custom_width.to_string(),
+            EditField::RecCustomH => self.engine.settings.recording.custom_height.to_string(),
+            EditField::RecCustomFps => self.engine.settings.recording.custom_fps.to_string(),
+        }
+    }
+
+    fn commit_active_edit(&mut self) {
+        let Some(field) = self.active_edit else {
+            return;
+        };
+        let parsed = self.edit_buf.trim().parse::<u32>();
+        let Ok(val) = parsed else {
+            self.edit_error = Some("Enter a valid number.".to_string());
+            return;
+        };
+        match field {
+            EditField::ReplayCustomW => {
+                let h = self.engine.settings.replay.custom_height;
+                match validate_custom_resolution(val, h, self.engine.settings.replay.codec) {
+                    Ok((w, nh)) => {
+                        self.engine.settings.replay.custom_width = w;
+                        self.engine.settings.replay.custom_height = nh;
+                        self.edit_error = None;
+                        self.active_edit = None;
+                        let _ = self.engine.save_settings();
+                    }
+                    Err(e) => self.edit_error = Some(e.to_string()),
+                }
+            }
+            EditField::ReplayCustomH => {
+                let w = self.engine.settings.replay.custom_width;
+                match validate_custom_resolution(w, val, self.engine.settings.replay.codec) {
+                    Ok((nw, h)) => {
+                        self.engine.settings.replay.custom_width = nw;
+                        self.engine.settings.replay.custom_height = h;
+                        self.edit_error = None;
+                        self.active_edit = None;
+                        let _ = self.engine.save_settings();
+                    }
+                    Err(e) => self.edit_error = Some(e.to_string()),
+                }
+            }
+            EditField::ReplayCustomFps => match validate_custom_fps(val) {
+                Ok(fps) => {
+                    self.engine.settings.replay.custom_fps = fps;
+                    self.edit_error = None;
+                    self.active_edit = None;
+                    let _ = self.engine.save_settings();
+                }
+                Err(e) => self.edit_error = Some(e.to_string()),
+            },
+            EditField::RecCustomW => {
+                let h = self.engine.settings.recording.custom_height;
+                match validate_custom_resolution(val, h, self.engine.settings.recording.codec) {
+                    Ok((w, nh)) => {
+                        self.engine.settings.recording.custom_width = w;
+                        self.engine.settings.recording.custom_height = nh;
+                        self.edit_error = None;
+                        self.active_edit = None;
+                        let _ = self.engine.save_settings();
+                    }
+                    Err(e) => self.edit_error = Some(e.to_string()),
+                }
+            }
+            EditField::RecCustomH => {
+                let w = self.engine.settings.recording.custom_width;
+                match validate_custom_resolution(w, val, self.engine.settings.recording.codec) {
+                    Ok((nw, h)) => {
+                        self.engine.settings.recording.custom_width = nw;
+                        self.engine.settings.recording.custom_height = h;
+                        self.edit_error = None;
+                        self.active_edit = None;
+                        let _ = self.engine.save_settings();
+                    }
+                    Err(e) => self.edit_error = Some(e.to_string()),
+                }
+            }
+            EditField::RecCustomFps => match validate_custom_fps(val) {
+                Ok(fps) => {
+                    self.engine.settings.recording.custom_fps = fps;
+                    self.edit_error = None;
+                    self.active_edit = None;
+                    let _ = self.engine.save_settings();
+                }
+                Err(e) => self.edit_error = Some(e.to_string()),
+            },
+        }
+    }
+
+    fn handle_edit_keydown(&mut self, vk: u32) -> bool {
+        let Some(field) = self.active_edit else {
+            return false;
+        };
+        match vk {
+            0x0D => {
+                // Enter
+                let is_replay = matches!(
+                    field,
+                    EditField::ReplayCustomW
+                        | EditField::ReplayCustomH
+                        | EditField::ReplayCustomFps
+                );
+                self.commit_active_edit();
+                if is_replay && self.edit_error.is_none() {
+                    self.engine.restart_replay_if_enabled();
+                }
+                self.invalidate();
+                true
+            }
+            0x1B => {
+                // Escape
+                self.active_edit = None;
+                self.edit_error = None;
+                self.invalidate();
+                true
+            }
+            0x09 => {
+                // Tab between width & height
+                let next = match field {
+                    EditField::ReplayCustomW => Some(EditField::ReplayCustomH),
+                    EditField::ReplayCustomH => Some(EditField::ReplayCustomW),
+                    EditField::RecCustomW => Some(EditField::RecCustomH),
+                    EditField::RecCustomH => Some(EditField::RecCustomW),
+                    _ => None,
+                };
+                self.commit_active_edit();
+                if self.edit_error.is_none() {
+                    if let Some(nf) = next {
+                        self.active_edit = Some(nf);
+                        self.edit_buf = self.field_current_text(nf);
+                    }
+                }
+                self.invalidate();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_edit_char(&mut self, ch: char) -> bool {
+        if self.active_edit.is_none() {
+            return false;
+        }
+        if ch == '\x08' {
+            self.edit_buf.pop();
+            self.invalidate();
+            return true;
+        }
+        if ch.is_ascii_digit() && self.edit_buf.len() < 4 {
+            self.edit_buf.push(ch);
+            self.invalidate();
+            return true;
+        }
+        true
+    }
+
+    fn draw_input_box(&mut self, rt: &ID2D1HwndRenderTarget, r: D2D_RECT_F, field: EditField) {
+        let focused = self.active_edit == Some(field);
+        let text = if focused {
+            format!("{}|", self.edit_buf)
+        } else {
+            self.field_current_text(field)
+        };
+        fill_round(rt, r, 4.0, BG_INPUT);
+        stroke_round(
+            rt,
+            r,
+            4.0,
+            if focused { ACCENT } else { BORDER_STRONG },
+            if focused { 1.4 } else { 1.0 },
+        );
+        draw_text(
+            rt,
+            &self.fmt_mono,
+            &text,
+            r,
+            TEXT_PRIMARY,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        );
+        self.hitboxes.push(HitBox {
+            rect: r,
+            action: Action::FocusEdit(field),
+        });
+    }
+
+    fn draw_custom_res_row(
+        &mut self,
+        rt: &ID2D1HwndRenderTarget,
+        x: f32,
+        y: f32,
+        w: f32,
+        is_replay: bool,
+    ) -> f32 {
+        let row_h = 44.0;
+        let r = rect(x, y, x + w, y + row_h);
+        fill_round(rt, r, 5.0, BG_CHROME);
+        stroke_round(rt, r, 5.0, ACCENT_BORDER, 1.0);
+
+        let desc = self
+            .edit_error
+            .clone()
+            .unwrap_or_else(|| "Custom Width × Height (even values, 320–7680 × 320–4320)".into());
+        let desc_color = if self.edit_error.is_some() {
+            REC_TEXT
+        } else {
+            TEXT_SECONDARY
+        };
+        draw_text(
+            rt,
+            &self.fmt_small,
+            &desc,
+            rect(x + 14.0, y, x + w - 260.0, y + row_h),
+            desc_color,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        );
+
+        let (fw, fh) = if is_replay {
+            (EditField::ReplayCustomW, EditField::ReplayCustomH)
+        } else {
+            (EditField::RecCustomW, EditField::RecCustomH)
+        };
+        self.draw_input_box(
+            rt,
+            rect(r.right - 246.0, y + 9.0, r.right - 176.0, y + 35.0),
+            fw,
+        );
+        draw_text(
+            rt,
+            &self.fmt_small,
+            "×",
+            rect(r.right - 176.0, y, r.right - 156.0, y + row_h),
+            TEXT_MUTED,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+        );
+        self.draw_input_box(
+            rt,
+            rect(r.right - 156.0, y + 9.0, r.right - 86.0, y + 35.0),
+            fh,
+        );
+        self.draw_btn(
+            rt,
+            rect(r.right - 76.0, y + 9.0, r.right - 12.0, y + 35.0),
+            "Apply",
+            true,
+            Action::ApplyCustomInputs(is_replay),
+        );
+        y + row_h + 4.0
+    }
+
+    fn draw_custom_fps_row(
+        &mut self,
+        rt: &ID2D1HwndRenderTarget,
+        x: f32,
+        y: f32,
+        w: f32,
+        is_replay: bool,
+    ) -> f32 {
+        let row_h = 44.0;
+        let r = rect(x, y, x + w, y + row_h);
+        fill_round(rt, r, 5.0, BG_CHROME);
+        stroke_round(rt, r, 5.0, ACCENT_BORDER, 1.0);
+
+        let desc = self
+            .edit_error
+            .clone()
+            .unwrap_or_else(|| "Custom FPS (15–240, click box to type or use - / +)".into());
+        let desc_color = if self.edit_error.is_some() {
+            REC_TEXT
+        } else {
+            TEXT_SECONDARY
+        };
+        draw_text(
+            rt,
+            &self.fmt_small,
+            &desc,
+            rect(x + 14.0, y, x + w - 260.0, y + row_h),
+            desc_color,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        );
+
+        let (field, dec_act, inc_act) = if is_replay {
+            (
+                EditField::ReplayCustomFps,
+                Action::AdjustReplayCustomFps(-5),
+                Action::AdjustReplayCustomFps(5),
+            )
+        } else {
+            (
+                EditField::RecCustomFps,
+                Action::AdjustRecCustomFps(-5),
+                Action::AdjustRecCustomFps(5),
+            )
+        };
+        self.draw_btn(
+            rt,
+            rect(r.right - 232.0, y + 9.0, r.right - 200.0, y + 35.0),
+            "-",
+            false,
+            dec_act,
+        );
+        self.draw_input_box(
+            rt,
+            rect(r.right - 194.0, y + 9.0, r.right - 122.0, y + 35.0),
+            field,
+        );
+        self.draw_btn(
+            rt,
+            rect(r.right - 116.0, y + 9.0, r.right - 84.0, y + 35.0),
+            "+",
+            false,
+            inc_act,
+        );
+        self.draw_btn(
+            rt,
+            rect(r.right - 76.0, y + 9.0, r.right - 12.0, y + 35.0),
+            "Apply",
+            true,
+            Action::ApplyCustomInputs(is_replay),
+        );
+        y + row_h + 4.0
     }
 
     fn draw_setting_row<F>(
@@ -2553,6 +3047,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if state.handle_shortcut_keydown(vk) {
                 return LRESULT(0);
             }
+            if state.handle_edit_keydown(vk) {
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_CHAR => {
+            if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                if state.handle_edit_char(ch) {
+                    return LRESULT(0);
+                }
+            }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_HOTKEY => {
@@ -2578,11 +3083,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if wparam.0 == TIMER_UI_REFRESH {
                 state.engine.refresh_metrics();
                 state.update_tray_tooltip();
-                if !state.is_hidden
-                    && (state.engine.is_recording()
-                        || state.view == View::Audio
-                        || state.view == View::Dashboard)
-                {
+                if !state.is_hidden {
                     state.invalidate();
                 }
             }

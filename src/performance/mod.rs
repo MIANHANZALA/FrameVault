@@ -1,3 +1,6 @@
+pub mod gpu_monitor;
+pub use gpu_monitor::{GpuMonitor, GpuTelemetry};
+
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use windows::Win32::Foundation::FILETIME;

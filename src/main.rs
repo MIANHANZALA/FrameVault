@@ -362,12 +362,23 @@ fn run_self_test() {
 
 fn run_benchmark() {
     println!("=== FRAMEVAULT PERFORMANCE BENCHMARK ===");
+    let nv_luid = encoder::detect_capabilities().ok().map(|c| c.adapter_luid);
+    let gpu_mon = performance::GpuMonitor::start(nv_luid);
     let mut sampler = performance::ProcessSampler::new();
-    std::thread::sleep(Duration::from_millis(500));
+    std::thread::sleep(Duration::from_millis(1200));
     let idle = sampler.sample();
+    let idle_gpu = gpu_mon.snapshot();
     println!(
-        "IDLE: RAM={:.2} MB | CPU={:.2}%",
-        idle.working_set_mb, idle.cpu_percent
+        "IDLE: RAM={:.2} MB | CPU={:.2}% | NVML_GPU={:?}% | PDH_3D={:?}% (FV={:?}%) | NVENC={:?}% | DEC={:?}% | VRAM={:?}/{:?} MB",
+        idle.working_set_mb,
+        idle.cpu_percent,
+        idle_gpu.gpu_total_pct,
+        idle_gpu.gpu_3d_total_pct.map(|v| (v * 10.0).round() / 10.0),
+        idle_gpu.gpu_3d_app_pct.map(|v| (v * 10.0).round() / 10.0),
+        idle_gpu.encode_pct,
+        idle_gpu.decode_pct,
+        idle_gpu.vram_used_mb,
+        idle_gpu.vram_total_mb
     );
 
     let test_dir = std::env::temp_dir().join("framevault_bench");
@@ -388,6 +399,7 @@ fn run_benchmark() {
         Ok(sess) => {
             let (avg_3d, avg_enc) = sample_nvidia_for_5s();
             let active = sampler.sample();
+            let rec_gpu = gpu_mon.snapshot();
             let elapsed = start.elapsed().as_secs_f64();
             match sess.stop() {
                 Ok(res) => {
@@ -397,15 +409,20 @@ fn run_benchmark() {
                         0.0
                     };
                     println!(
-                        "RECORDING (5s 1080p60 HEVC): RAM={:.2} MB | CPU={:.2}% | GPU_3D={} | GPU_ENC={} | captured={} | dropped={} | effective_fps={:.1} | size={} bytes",
+                        "RECORDING (5s 1080p60 HEVC): RAM={:.2} MB | CPU={:.2}% | SMI_3D={} | SMI_ENC={} | NVML_GPU={:?}% | NVML_ENC={:?}% | PDH_3D={:?}% (FV={:?}%) | VRAM={:?}/{:?} MB | captured={} | dropped={} | effective_fps={:.1}",
                         active.working_set_mb,
                         active.cpu_percent,
                         fmt_opt_pct(avg_3d),
                         fmt_opt_pct(avg_enc),
+                        rec_gpu.gpu_total_pct,
+                        rec_gpu.encode_pct,
+                        rec_gpu.gpu_3d_total_pct.map(|v| (v * 10.0).round() / 10.0),
+                        rec_gpu.gpu_3d_app_pct.map(|v| (v * 10.0).round() / 10.0),
+                        rec_gpu.vram_used_mb,
+                        rec_gpu.vram_total_mb,
                         res.captured_frames,
                         res.dropped_frames,
-                        fps,
-                        res.bytes_written
+                        fps
                     );
                 }
                 Err(e) => println!("[FAIL] Benchmark stop failed: {e}"),
@@ -425,6 +442,7 @@ fn run_benchmark() {
         Ok(engine) => {
             let (avg_3d, avg_enc) = sample_nvidia_for_5s();
             let rep_metrics = sampler.sample();
+            let rep_gpu = gpu_mon.snapshot();
             let cap = engine
                 .counters
                 .captured_frames
@@ -434,11 +452,15 @@ fn run_benchmark() {
                 .dropped_frames
                 .load(std::sync::atomic::Ordering::Relaxed);
             println!(
-                "INSTANT_REPLAY (5s 1080p60 HEVC): RAM={:.2} MB | CPU={:.2}% | GPU_3D={} | GPU_ENC={} | captured={} | dropped={}",
+                "INSTANT_REPLAY (5s 1080p60 HEVC): RAM={:.2} MB | CPU={:.2}% | SMI_3D={} | SMI_ENC={} | NVML_GPU={:?}% | NVML_ENC={:?}% | PDH_3D={:?}% (FV={:?}%) | captured={} | dropped={}",
                 rep_metrics.working_set_mb,
                 rep_metrics.cpu_percent,
                 fmt_opt_pct(avg_3d),
                 fmt_opt_pct(avg_enc),
+                rep_gpu.gpu_total_pct,
+                rep_gpu.encode_pct,
+                rep_gpu.gpu_3d_total_pct.map(|v| (v * 10.0).round() / 10.0),
+                rep_gpu.gpu_3d_app_pct.map(|v| (v * 10.0).round() / 10.0),
                 cap,
                 drp
             );

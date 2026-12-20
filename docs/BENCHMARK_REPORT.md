@@ -35,3 +35,17 @@
 | **Instant Replay (5s 1080p60 HEVC)** | `196.43 MB` | `0.57%` | `16.4%` | `20.4%` | `294` | `0` |
 
 Note: On a display wired directly to the NVIDIA GPU (`nvidia_owned = true`), FrameVault uses the direct GPU-side `CopyResource` path with zero CPU frame copies. NVIDIA ShadowPlay / Instant Replay was not benchmarked side-by-side in this automated run.
+
+---
+
+## Live NVML + Windows PDH GPU Telemetry Verification (2026-12-20)
+
+Verified `GpuMonitor` (dynamically loaded `nvml.dll` + PDH `\GPU Engine(*engtype_3D)\Utilization Percentage` filtered by NVIDIA adapter `LUID` and FrameVault `PID`) against `nvidia-smi` reference readings:
+
+| Mode | Process RAM | Process CPU | NVML GPU Total | NVML NVENC | PDH 3D (Total / FV) | VRAM Used / Total | Frames (Dropped) |
+|---|---|---|---|---|---|---|---|
+| **Idle** | `45.91 MB` | `0.53%` | `15%` | `22%` | `0.0%` (`0.0%` FV) | `634 / 8188 MB` | — |
+| **Recording (5s 1080p60 HEVC)** | `175.59 MB` | `0.44%` | `15%` (`SMI 13.4%`) | `59%` (`SMI 46.8%`) | `6.4%` (`0.6%` FV) | `693 / 8188 MB` | `303` (`0` dropped, `57.8 FPS`) |
+| **Instant Replay (5s 1080p60 HEVC)** | `222.42 MB` | `0.36%` | `4%` (`SMI 1.0%`) | `57%` (`SMI 48.4%`) | `0.6%` (`0.3%` FV) | `693 / 8188 MB` | `294` (`0` dropped) |
+
+*Note: NVENC readings included a concurrent background Instant Replay instance already running on the PC during the benchmark.*
