@@ -30,15 +30,14 @@ impl OptimusTransferMode {
 }
 
 /// Stage 1 of the pipelined Optimus bridge (runs on the capture/iGPU thread).
-/// Uses double-buffered staging textures (`staging[2]`) so GPU readback (`CopyResource`)
-/// can overlap with CPU mapping/copying into a recycled `Vec<u8>` buffer.
+/// Reads the latest captured texture strictly in chronological order into a recycled `Vec<u8>`
+/// buffer, eliminating A/B stale-frame oscillation while still overlapping with Stage 2
+/// (`OptimusUploadStage` + NVENC) on the encode thread.
 pub struct OptimusReadbackStage {
     width: u32,
     height: u32,
     context: ID3D11DeviceContext,
-    staging: [ID3D11Texture2D; 2],
-    write_idx: usize,
-    primed: bool,
+    staging: ID3D11Texture2D,
 }
 
 unsafe impl Send for OptimusReadbackStage {}
@@ -50,16 +49,7 @@ impl OptimusReadbackStage {
         width: u32,
         height: u32,
     ) -> Result<Self> {
-        let s0 = create_tex(
-            &src_device,
-            width,
-            height,
-            D3D11_USAGE_STAGING,
-            0,
-            D3D11_CPU_ACCESS_READ.0 as u32,
-            0,
-        )?;
-        let s1 = create_tex(
+        let staging = create_tex(
             &src_device,
             width,
             height,
@@ -72,18 +62,12 @@ impl OptimusReadbackStage {
             width,
             height,
             context: src_context,
-            staging: [s0, s1],
-            write_idx: 0,
-            primed: false,
+            staging,
         })
     }
 
-    /// Copies `src_tex` into the staging ring and reads the ready frame into `out`.
-    /// Returns `Ok(true)` if `out` contains a valid BGRA frame ready for Stage 2 upload,
-    /// or `Ok(false)` on the single priming frame.
+    /// Copies `src_tex` into the staging texture and reads the exact latest frame into `out`.
     pub fn readback_into(&mut self, src_tex: &ID3D11Texture2D, out: &mut Vec<u8>) -> Result<bool> {
-        let w_idx = self.write_idx;
-        let r_idx = w_idx ^ 1;
         let row_bytes = (self.width as usize) * 4;
         let needed = row_bytes * (self.height as usize);
         if out.len() != needed {
@@ -91,23 +75,11 @@ impl OptimusReadbackStage {
         }
 
         unsafe {
-            // Queue async GPU->staging copy into slot `w_idx`.
-            self.context.CopyResource(&self.staging[w_idx], src_tex);
-            self.write_idx = r_idx;
-
-            // On the very first frame, also map immediately so we don't drop frame 0.
-            let map_idx = if self.primed { r_idx } else { w_idx };
-            self.primed = true;
+            self.context.CopyResource(&self.staging, src_tex);
 
             let mut src_map = D3D11_MAPPED_SUBRESOURCE::default();
             self.context
-                .Map(
-                    &self.staging[map_idx],
-                    0,
-                    D3D11_MAP_READ,
-                    0,
-                    Some(&mut src_map),
-                )
+                .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut src_map))
                 .map_err(|e| {
                     FrameVaultError::OptimusTransfer(format!("Map staging failed: {e}"))
                 })?;
@@ -126,7 +98,7 @@ impl OptimusReadbackStage {
                     );
                 }
             }
-            self.context.Unmap(&self.staging[map_idx], 0);
+            self.context.Unmap(&self.staging, 0);
         }
         Ok(true)
     }
