@@ -610,44 +610,64 @@ impl AppUiState {
                 );
             }
             Action::CycleSysDevice => {
-                if self.engine.output_devices.len() > 1 {
+                if !self.engine.output_devices.is_empty() {
+                    let mut devices = vec![crate::audio::AudioDeviceInfo {
+                        id: String::new(),
+                        name: "Default Output Device".into(),
+                        is_default: true,
+                    }];
+                    devices.extend(self.engine.output_devices.iter().cloned());
                     let cur = self
                         .engine
                         .output_devices
                         .iter()
                         .position(|d| d.id == self.engine.settings.audio.system_device_id)
                         .unwrap_or(0);
-                    let next = (cur + 1) % self.engine.output_devices.len();
-                    let name = self.engine.output_devices[next].name.clone();
-                    self.engine.settings.audio.system_device_id =
-                        self.engine.output_devices[next].id.clone();
+                    let cur = if self.engine.settings.audio.system_device_id.is_empty() {
+                        0
+                    } else {
+                        cur + 1
+                    };
+                    let next = (cur + 1) % devices.len();
+                    let name = devices[next].name.clone();
+                    self.engine.settings.audio.system_device_id = devices[next].id.clone();
                     self.engine.settings.audio.system_device_name = name.clone();
                     self.apply_and_notify(
                         true,
                         "System audio device updated",
                         format!("Using {name}."),
-                        false,
+                        true,
                     );
                 }
             }
             Action::CycleMicDevice => {
-                if self.engine.input_devices.len() > 1 {
+                if !self.engine.input_devices.is_empty() {
+                    let mut devices = vec![crate::audio::AudioDeviceInfo {
+                        id: String::new(),
+                        name: "Default Input Device".into(),
+                        is_default: true,
+                    }];
+                    devices.extend(self.engine.input_devices.iter().cloned());
                     let cur = self
                         .engine
                         .input_devices
                         .iter()
                         .position(|d| d.id == self.engine.settings.audio.mic_device_id)
                         .unwrap_or(0);
-                    let next = (cur + 1) % self.engine.input_devices.len();
-                    let name = self.engine.input_devices[next].name.clone();
-                    self.engine.settings.audio.mic_device_id =
-                        self.engine.input_devices[next].id.clone();
+                    let cur = if self.engine.settings.audio.mic_device_id.is_empty() {
+                        0
+                    } else {
+                        cur + 1
+                    };
+                    let next = (cur + 1) % devices.len();
+                    let name = devices[next].name.clone();
+                    self.engine.settings.audio.mic_device_id = devices[next].id.clone();
                     self.engine.settings.audio.mic_device_name = name.clone();
                     self.apply_and_notify(
                         true,
                         "Microphone device updated",
                         format!("Using {name}."),
-                        false,
+                        true,
                     );
                 }
             }

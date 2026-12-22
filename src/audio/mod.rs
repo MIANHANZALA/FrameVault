@@ -1,5 +1,6 @@
 pub mod aac;
 pub mod wasapi;
+use crate::audio::aac::MfAacEncoder;
 
 use crate::error::Result;
 use crate::performance::QpcClock;
@@ -8,9 +9,48 @@ use crate::storage::{AudioPacket, AudioTrackConfig};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
 pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
 pub const AUDIO_CHANNELS: u16 = 2;
+
+/// Adds two interleaved signed 16-bit stereo buffers with independent gains and saturation.
+fn mix_pcm_i16(a: &[u8], b: &[u8], gain_a: f32, gain_b: f32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(a.len().max(b.len()));
+    for i in (0..a.len().max(b.len())).step_by(2) {
+        let sample = |buf: &[u8]| {
+            if i + 1 < buf.len() {
+                i16::from_le_bytes([buf[i], buf[i + 1]]) as f32
+            } else {
+                0.0
+            }
+        };
+        let mixed = (sample(a) * gain_a + sample(b) * gain_b)
+            .round()
+            .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        out.extend_from_slice(&mixed.to_le_bytes());
+    }
+    out
+}
+
+#[cfg(test)]
+mod mixer_tests {
+    use super::*;
+    #[test]
+    fn mixed_pcm_combines_and_clamps_with_gain() {
+        let a = [20_000i16, -20_000]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect::<Vec<_>>();
+        let b = [20_000i16, -20_000]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect::<Vec<_>>();
+        let out = mix_pcm_i16(&a, &b, 1.0, 1.0);
+        assert_eq!(i16::from_le_bytes([out[0], out[1]]), i16::MAX);
+        assert_eq!(i16::from_le_bytes([out[2], out[3]]), i16::MIN);
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct AudioDeviceInfo {
@@ -174,7 +214,6 @@ impl AudioSession {
                 )?);
             }
             (true, true, AudioTrackMode::SingleMixed) => {
-                // Single track output (System loopback primary; avoids lock-heavy mixer stalls).
                 track_configs.push(AudioTrackConfig {
                     sample_rate: AUDIO_SAMPLE_RATE,
                     channels: AUDIO_CHANNELS,
@@ -182,20 +221,66 @@ impl AudioSession {
                     name: "System + Mic (Mixed)".to_string(),
                 });
                 let sys_dev = audio_settings.system_device_id.clone();
+                let mic_dev = audio_settings.mic_device_id.clone();
+                let (sys_tx, sys_rx) = crossbeam_channel::bounded(64);
+                let (mic_tx, mic_rx) = crossbeam_channel::bounded(64);
                 let sf = Arc::clone(&stop_flag);
                 let ctrl = Arc::clone(&controls);
-                threads.push(thread::Builder::new().name("fv-audio-mix".into()).spawn(
+                threads.push(
+                    thread::Builder::new()
+                        .name("fv-audio-mix-sys".into())
+                        .spawn(move || {
+                            wasapi::run_capture_pcm_track(true, sys_dev, ctrl, clock, sf, sys_tx)
+                        })?,
+                );
+                let sf = Arc::clone(&stop_flag);
+                let ctrl = Arc::clone(&controls);
+                threads.push(
+                    thread::Builder::new()
+                        .name("fv-audio-mix-mic".into())
+                        .spawn(move || {
+                            wasapi::run_capture_pcm_track(false, mic_dev, ctrl, clock, sf, mic_tx)
+                        })?,
+                );
+                let sf = Arc::clone(&stop_flag);
+                threads.push(thread::Builder::new().name("fv-audio-mixer".into()).spawn(
                     move || {
-                        wasapi::run_capture_track(
-                            true,
-                            sys_dev,
-                            0,
-                            bitrate_kbps,
-                            ctrl,
-                            clock,
-                            sf,
-                            packet_tx,
-                        );
+                        let com_initialized =
+                            unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+                        if !com_initialized {
+                            return;
+                        }
+                        let Ok(encoder) =
+                            MfAacEncoder::new(AUDIO_SAMPLE_RATE, AUDIO_CHANNELS, bitrate_kbps)
+                        else {
+                            unsafe { CoUninitialize() };
+                            return;
+                        };
+                        while !sf.load(Ordering::Relaxed) {
+                            let Ok(sys) = sys_rx.recv_timeout(std::time::Duration::from_millis(20))
+                            else {
+                                continue;
+                            };
+                            let mic = mic_rx.try_recv().ok();
+                            let data = if let Some(mic) = mic {
+                                mix_pcm_i16(&sys.data, &mic.data, 1.0, 1.0)
+                            } else {
+                                sys.data
+                            };
+                            if let Ok(aus) = encoder.encode_pcm_i16(&data, sys.pts_100ns) {
+                                for (data, pts_100ns) in aus {
+                                    let _ = packet_tx.try_send(AudioPacket {
+                                        track_index: 0,
+                                        data,
+                                        pts_100ns,
+                                    });
+                                }
+                            }
+                        }
+                        // Keep channels drained while capture observes stop, then capture threads exit and drop senders.
+                        drop(sys_rx);
+                        drop(mic_rx);
+                        unsafe { CoUninitialize() };
                     },
                 )?);
             }

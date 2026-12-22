@@ -142,10 +142,17 @@ impl Mp4Muxer {
         let next_track_id = 2 + self.audio_tracks.len() as u32;
         payload.extend_from_slice(&build_mvhd(movie_dur_ms, next_track_id));
         payload.extend_from_slice(&self.build_video_trak(1, video_dur_ms));
-        for (idx, track) in self.audio_tracks.iter().enumerate() {
+        // Media Foundation reverses moov trak boxes into a LIFO list and defaults to Stream 0;
+        // emit System Audio (track 2, flags 0x03) last for Windows players, preserving its ID elsewhere.
+        for (idx, track) in self.audio_tracks.iter().enumerate().rev() {
             let track_dur_ms = (track.total_duration * u64::from(MOVIE_TIMESCALE))
                 / u64::from(track.config.sample_rate.max(1));
-            payload.extend_from_slice(&build_audio_trak((idx + 2) as u32, track_dur_ms, track));
+            payload.extend_from_slice(&build_audio_trak(
+                (idx + 2) as u32,
+                track_dur_ms,
+                track,
+                idx == 0,
+            ));
         }
         make_box(b"moov", &payload)
     }
@@ -158,6 +165,7 @@ impl Mp4Muxer {
             self.config.width,
             self.config.height,
             false,
+            true,
         ));
 
         let mut mdia = Vec::with_capacity(1536);
@@ -362,7 +370,14 @@ fn build_mvhd(duration_ms: u64, next_track_id: u32) -> Vec<u8> {
     make_full_box(b"mvhd", 1, 0, &p)
 }
 
-fn build_tkhd(track_id: u32, duration_ms: u64, width: u32, height: u32, is_audio: bool) -> Vec<u8> {
+fn build_tkhd(
+    track_id: u32,
+    duration_ms: u64,
+    width: u32,
+    height: u32,
+    is_audio: bool,
+    enabled: bool,
+) -> Vec<u8> {
     let mut p = Vec::with_capacity(96);
     p.extend_from_slice(&0u64.to_be_bytes()); // creation_time
     p.extend_from_slice(&0u64.to_be_bytes()); // modification_time
@@ -386,7 +401,8 @@ fn build_tkhd(track_id: u32, duration_ms: u64, width: u32, height: u32, is_audio
     p.extend_from_slice(&0x4000_0000u32.to_be_bytes());
     p.extend_from_slice(&(width << 16).to_be_bytes());
     p.extend_from_slice(&(height << 16).to_be_bytes());
-    make_full_box(b"tkhd", 1, 0x0000_0003, &p)
+    let flags = if enabled { 0x0000_0003 } else { 0x0000_0002 };
+    make_full_box(b"tkhd", 1, flags, &p)
 }
 
 fn build_mdhd(timescale: u32, duration: u64) -> Vec<u8> {
@@ -426,9 +442,21 @@ fn build_dinf() -> Vec<u8> {
     make_box(b"dinf", &make_full_box(b"dref", 0, 0, &dref))
 }
 
-fn build_audio_trak(track_id: u32, duration_ms: u64, track: &AudioTrackState) -> Vec<u8> {
+fn build_audio_trak(
+    track_id: u32,
+    duration_ms: u64,
+    track: &AudioTrackState,
+    is_primary_audio: bool,
+) -> Vec<u8> {
     let mut trak = Vec::with_capacity(1024);
-    trak.extend_from_slice(&build_tkhd(track_id, duration_ms, 0, 0, true));
+    trak.extend_from_slice(&build_tkhd(
+        track_id,
+        duration_ms,
+        0,
+        0,
+        true,
+        is_primary_audio,
+    ));
 
     let mut mdia = Vec::with_capacity(768);
     mdia.extend_from_slice(&build_mdhd(track.config.sample_rate, track.total_duration));
@@ -439,7 +467,7 @@ fn build_audio_trak(track_id: u32, duration_ms: u64, track: &AudioTrackState) ->
     minf.extend_from_slice(&build_dinf());
 
     let mut stbl = Vec::with_capacity(512);
-    stbl.extend_from_slice(&build_audio_stsd(&track.config));
+    stbl.extend_from_slice(&build_audio_stsd(track_id, &track.config));
     stbl.extend_from_slice(&build_stts(&track.samples));
     stbl.extend_from_slice(&build_stsc_one_per_chunk());
     stbl.extend_from_slice(&build_stsz(&track.samples));
@@ -451,8 +479,8 @@ fn build_audio_trak(track_id: u32, duration_ms: u64, track: &AudioTrackState) ->
     make_box(b"trak", &trak)
 }
 
-fn build_audio_stsd(cfg: &AudioTrackConfig) -> Vec<u8> {
-    let esds = build_esds(&cfg.audio_specific_config);
+fn build_audio_stsd(track_id: u32, cfg: &AudioTrackConfig) -> Vec<u8> {
+    let esds = build_esds(track_id as u16, &cfg.audio_specific_config);
     let mut entry = Vec::with_capacity(32 + esds.len());
     entry.extend_from_slice(&[0u8; 6]); // reserved
     entry.extend_from_slice(&1u16.to_be_bytes()); // data_reference_index
@@ -470,7 +498,7 @@ fn build_audio_stsd(cfg: &AudioTrackConfig) -> Vec<u8> {
     make_full_box(b"stsd", 0, 0, &stsd)
 }
 
-fn build_esds(asc: &[u8]) -> Vec<u8> {
+fn build_esds(es_id: u16, asc: &[u8]) -> Vec<u8> {
     let dec_spec_len = asc.len();
     let dec_cfg_len = 13 + 2 + dec_spec_len;
     let es_len = 3 + 2 + dec_cfg_len + 3;
@@ -478,7 +506,7 @@ fn build_esds(asc: &[u8]) -> Vec<u8> {
     let mut p = Vec::with_capacity(es_len + 4);
     p.push(0x03); // ES_DescrTag
     p.push(es_len as u8);
-    p.extend_from_slice(&1u16.to_be_bytes()); // ES_ID
+    p.extend_from_slice(&es_id.to_be_bytes()); // ES_ID
     p.push(0x00); // flags
 
     p.push(0x04); // DecoderConfigDescrTag
@@ -567,6 +595,83 @@ fn build_co64(samples: &[SampleEntry]) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::settings::ContainerFormat;
+
+    #[test]
+    fn mp4_separate_audio_tracks_marks_primary_enabled_and_secondary_inactive() {
+        let config = |name: &str| AudioTrackConfig {
+            sample_rate: 48_000,
+            channels: 2,
+            audio_specific_config: vec![0x11, 0x90],
+            name: name.into(),
+        };
+        let primary = AudioTrackState {
+            config: config("System Audio"),
+            samples: Vec::new(),
+            last_pts_100ns: None,
+            total_duration: 0,
+        };
+        let secondary = AudioTrackState {
+            config: config("Microphone"),
+            samples: Vec::new(),
+            last_pts_100ns: None,
+            total_duration: 0,
+        };
+
+        for (track_id, track, enabled) in [(2, &primary, true), (3, &secondary, false)] {
+            let trak = build_audio_trak(track_id, 0, track, enabled);
+            let tkhd = trak.windows(4).position(|w| w == b"tkhd").unwrap();
+            let flags = (u32::from(trak[tkhd + 5]) << 16)
+                | (u32::from(trak[tkhd + 6]) << 8)
+                | u32::from(trak[tkhd + 7]);
+            assert_eq!(flags, if enabled { 0x000003 } else { 0x000002 });
+
+            let esds = trak.windows(4).position(|w| w == b"esds").unwrap();
+            let es_id = u16::from_be_bytes(trak[esds + 10..esds + 12].try_into().unwrap());
+            assert_eq!(es_id, track_id as u16);
+        }
+
+        let dir = std::env::temp_dir().join("framevault_mp4_track_order_test");
+        let path = dir.join("test.mp4");
+        std::fs::create_dir_all(&dir).unwrap();
+        let muxer = Mp4Muxer::create(
+            &path,
+            MuxConfig {
+                format: ContainerFormat::Mp4,
+                codec: VideoCodec::H264,
+                width: 16,
+                height: 16,
+                fps_num: 30,
+                fps_den: 1,
+                video_codec_config: vec![],
+                audio_tracks: vec![primary.config.clone(), secondary.config.clone()],
+            },
+        )
+        .unwrap();
+        let moov = muxer.build_moov();
+        let esds_positions: Vec<_> = moov
+            .windows(4)
+            .enumerate()
+            .filter_map(|(i, w)| (w == b"esds").then_some(i))
+            .collect();
+        let (track_3_pos, track_2_pos) = esds_positions
+            .iter()
+            .map(|&pos| {
+                let es_id = u16::from_be_bytes(moov[pos + 10..pos + 12].try_into().unwrap());
+                (es_id, pos)
+            })
+            .fold(
+                (None, None),
+                |(track_3, track_2), (es_id, pos)| match es_id {
+                    3 => (Some(pos), track_2),
+                    2 => (track_3, Some(pos)),
+                    _ => (track_3, track_2),
+                },
+            );
+        let (track_3_pos, track_2_pos) = (track_3_pos.unwrap(), track_2_pos.unwrap());
+        assert!(track_2_pos > track_3_pos);
+        drop(muxer);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn mp4_muxer_writes_valid_structure() {

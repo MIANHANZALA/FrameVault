@@ -23,6 +23,14 @@ use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
 const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SampleFormat {
+    Float32,
+    Int8,
+    Int16,
+    Int24,
+    Int32,
+}
 /// Exact 1024-frame stereo 16-bit PCM chunk size required by AAC-LC (1024 * 2ch * 2bytes).
 const AAC_PCM_CHUNK_BYTES: usize = 4096;
 
@@ -102,6 +110,58 @@ pub fn run_capture_track(
     stop_flag: Arc<AtomicBool>,
     packet_tx: crossbeam_channel::Sender<AudioPacket>,
 ) {
+    run_capture_impl(
+        is_loopback,
+        device_id,
+        track_index,
+        bitrate_kbps,
+        controls,
+        clock,
+        stop_flag,
+        packet_tx,
+        None,
+    );
+}
+
+#[derive(Debug, Clone)]
+pub struct PcmChunk {
+    pub pts_100ns: u64,
+    pub data: Vec<u8>,
+}
+
+pub fn run_capture_pcm_track(
+    is_loopback: bool,
+    device_id: String,
+    controls: Arc<SharedAudioControls>,
+    clock: QpcClock,
+    stop_flag: Arc<AtomicBool>,
+    pcm_tx: crossbeam_channel::Sender<PcmChunk>,
+) {
+    run_capture_impl(
+        is_loopback,
+        device_id,
+        0,
+        0,
+        controls,
+        clock,
+        stop_flag,
+        crossbeam_channel::bounded(1).0,
+        Some(pcm_tx),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_capture_impl(
+    is_loopback: bool,
+    device_id: String,
+    track_index: usize,
+    bitrate_kbps: u32,
+    controls: Arc<SharedAudioControls>,
+    clock: QpcClock,
+    stop_flag: Arc<AtomicBool>,
+    packet_tx: crossbeam_channel::Sender<AudioPacket>,
+    pcm_tx: Option<crossbeam_channel::Sender<PcmChunk>>,
+) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
@@ -131,6 +191,7 @@ pub fn run_capture_track(
             &mut pcm_scratch,
             &mut pcm_accum,
             &mut accum_start_pts,
+            pcm_tx.as_ref(),
         );
         if stop_flag.load(Ordering::Relaxed) {
             break;
@@ -172,7 +233,10 @@ fn capture_loop_once(
     pcm_scratch: &mut Vec<u8>,
     pcm_accum: &mut Vec<u8>,
     accum_start_pts: &mut Option<u64>,
+    pcm_tx: Option<&crossbeam_channel::Sender<PcmChunk>>,
 ) -> std::result::Result<(), String> {
+    pcm_accum.clear();
+    *accum_start_pts = None;
     unsafe {
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
@@ -196,7 +260,6 @@ fn capture_loop_once(
 
         let active_id = get_device_id(&device).unwrap_or_default();
         let active_name = get_device_name(&device).unwrap_or_else(|| "Audio Device".into());
-        info!(is_loopback, device = %active_name, "Opened WASAPI endpoint");
 
         let client: IAudioClient = device
             .Activate(CLSCTX_ALL, None)
@@ -206,10 +269,13 @@ fn capture_loop_once(
             .GetMixFormat()
             .map_err(|e| format!("GetMixFormat: {e}"))?;
         let mix_fmt = *mix_fmt_ptr;
-        let is_float = is_ieee_float(&mix_fmt, mix_fmt_ptr);
+        let format_tag = mix_fmt.wFormatTag;
+        let sample_format = sample_format(&mix_fmt, mix_fmt_ptr);
+        let bits_per_sample = mix_fmt.wBitsPerSample;
         let src_channels = mix_fmt.nChannels.max(1) as usize;
         let src_rate = mix_fmt.nSamplesPerSec.max(1);
         let block_align = mix_fmt.nBlockAlign.max(1) as usize;
+        info!(endpoint = %active_name, is_loopback, wFormatTag = format_tag, nChannels = src_channels, nSamplesPerSec = src_rate, wBitsPerSample = bits_per_sample, ?sample_format, "Opened WASAPI endpoint");
 
         // Loopback capture MUST NOT require AUDCLNT_STREAMFLAGS_EVENTCALLBACK on many Windows
         // headphone/USB drivers (Initialize fails or never signals events). Use a lightweight
@@ -362,7 +428,8 @@ fn capture_loop_once(
                             frames_available as usize,
                             src_channels,
                             src_rate,
-                            is_float,
+                            sample_format,
+                            bits_per_sample,
                             gain,
                             pcm_scratch,
                             &mut peak,
@@ -380,25 +447,24 @@ fn capture_loop_once(
                     if !pcm_scratch.is_empty() {
                         if accum_start_pts.is_none() {
                             *accum_start_pts = Some(pts_100ns);
+                        } else if pts_100ns.saturating_sub(accum_start_pts.unwrap_or(pts_100ns))
+                            > 2_000_000
+                        {
+                            *accum_start_pts = Some(pts_100ns);
+                            pcm_accum.clear();
                         }
                         pcm_accum.extend_from_slice(pcm_scratch);
-                        flush_aac_chunks(
-                            encoder,
-                            track_index,
-                            pcm_accum,
-                            accum_start_pts,
-                            packet_tx,
-                        );
-                    }
-                }
-
-                // For loopback, Windows sends NO packets when nothing is playing on the endpoint.
-                // Emit continuous silence chunks aligned to the QPC clock so MP4/MKV audio stays in sync.
-                if is_loopback && !drained_any && encoder.is_some() {
-                    if let Some(last_ts) = *accum_start_pts {
-                        let now = clock.elapsed_100ns();
-                        if now.saturating_sub(last_ts) >= 213_333 {
-                            pcm_accum.resize(pcm_accum.len() + AAC_PCM_CHUNK_BYTES, 0);
+                        if let Some(tx) = pcm_tx {
+                            while pcm_accum.len() >= AAC_PCM_CHUNK_BYTES {
+                                let ts = accum_start_pts.unwrap_or(pts_100ns);
+                                let _ = tx.try_send(PcmChunk {
+                                    pts_100ns: ts,
+                                    data: pcm_accum[..AAC_PCM_CHUNK_BYTES].to_vec(),
+                                });
+                                pcm_accum.drain(..AAC_PCM_CHUNK_BYTES);
+                                *accum_start_pts = Some(ts + 213_333);
+                            }
+                        } else {
                             flush_aac_chunks(
                                 encoder,
                                 track_index,
@@ -407,8 +473,26 @@ fn capture_loop_once(
                                 packet_tx,
                             );
                         }
-                    } else {
-                        *accum_start_pts = Some(clock.elapsed_100ns());
+                    }
+                }
+
+                // For loopback, Windows sends NO packets when nothing is playing on the endpoint.
+                // Emit continuous silence chunks aligned to the QPC clock so MP4/MKV audio stays in sync.
+                if is_loopback && !drained_any && encoder.is_some() {
+                    let now = clock.elapsed_100ns();
+                    let chunks = resync_loopback_pacer(accum_start_pts, now);
+                    if chunks == 0 {
+                        pcm_accum.clear();
+                    }
+                    for _ in 0..chunks {
+                        pcm_accum.resize(pcm_accum.len() + AAC_PCM_CHUNK_BYTES, 0);
+                        flush_aac_chunks(
+                            encoder,
+                            track_index,
+                            pcm_accum,
+                            accum_start_pts,
+                            packet_tx,
+                        );
                     }
                 }
             }
@@ -451,19 +535,44 @@ fn flush_aac_chunks(
     }
 }
 
-unsafe fn is_ieee_float(fmt: &WAVEFORMATEX, ptr: *const WAVEFORMATEX) -> bool {
-    if fmt.wFormatTag == WAVE_FORMAT_IEEE_FLOAT {
-        return true;
+fn resync_loopback_pacer(accum_start_pts: &mut Option<u64>, now: u64) -> usize {
+    if let Some(last) = *accum_start_pts {
+        if now.saturating_sub(last) > 2_000_000 {
+            *accum_start_pts = Some(now);
+            return 0;
+        }
+        return (now.saturating_sub(last) / 213_333).min(8) as usize;
     }
-    if fmt.wFormatTag == WAVE_FORMAT_PCM as u16 {
-        return false;
-    }
-    if fmt.wFormatTag == WAVE_FORMAT_EXTENSIBLE && fmt.cbSize >= 22 {
+    *accum_start_pts = Some(now);
+    0
+}
+
+unsafe fn sample_format(fmt: &WAVEFORMATEX, ptr: *const WAVEFORMATEX) -> SampleFormat {
+    let tag = if fmt.wFormatTag == WAVE_FORMAT_EXTENSIBLE && fmt.cbSize >= 22 {
         let ext_subformat_ptr = (ptr as *const u8).add(std::mem::size_of::<WAVEFORMATEX>() + 6);
-        let guid_bytes = std::slice::from_raw_parts(ext_subformat_ptr, 16);
-        return guid_bytes[0] == 0x03 && guid_bytes[1] == 0x00 && guid_bytes[2] == 0x00;
+        let raw = std::slice::from_raw_parts(ext_subformat_ptr, 16);
+        let float = windows::core::GUID::from_u128(0x00000003_0000_0010_8000_00AA00389B71);
+        let pcm = windows::core::GUID::from_u128(0x00000001_0000_0010_8000_00AA00389B71);
+        if raw == std::slice::from_raw_parts(&float as *const _ as *const u8, 16) {
+            WAVE_FORMAT_IEEE_FLOAT
+        } else if raw == std::slice::from_raw_parts(&pcm as *const _ as *const u8, 16) {
+            WAVE_FORMAT_PCM as u16
+        } else {
+            fmt.wFormatTag
+        }
+    } else {
+        fmt.wFormatTag
+    };
+    if tag == WAVE_FORMAT_IEEE_FLOAT {
+        SampleFormat::Float32
+    } else {
+        match fmt.wBitsPerSample {
+            8 => SampleFormat::Int8,
+            16 => SampleFormat::Int16,
+            24 => SampleFormat::Int24,
+            _ => SampleFormat::Int32,
+        }
     }
-    fmt.wBitsPerSample == 32
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -472,7 +581,8 @@ fn convert_to_48k_stereo_i16(
     frames: usize,
     src_ch: usize,
     src_rate: u32,
-    is_float: bool,
+    sample_format: SampleFormat,
+    bits_per_sample: u16,
     gain: f32,
     out: &mut Vec<u8>,
     peak: &mut f32,
@@ -491,11 +601,15 @@ fn convert_to_48k_stereo_i16(
     }
     out.reserve(out_frames * 4);
 
-    let step = (frames as f64) / (out_frames.max(1) as f64);
+    let step = f64::from(src_rate) / f64::from(AUDIO_SAMPLE_RATE);
     for i in 0..out_frames {
-        let src_idx = ((i as f64) * step).floor() as usize;
-        let idx = src_idx.min(frames - 1);
-        let (l, r) = read_stereo_sample(src, idx, src_ch, is_float);
+        let pos = i as f64 * step;
+        let idx = (pos.floor() as usize).min(frames - 1);
+        let idx2 = (idx + 1).min(frames - 1);
+        let frac = (pos - pos.floor()) as f32;
+        let (l0, r0) = read_stereo_sample(src, idx, src_ch, sample_format, bits_per_sample);
+        let (l1, r1) = read_stereo_sample(src, idx2, src_ch, sample_format, bits_per_sample);
+        let (l, r) = (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac);
         let sl = (l * gain).clamp(-1.0, 1.0);
         let sr = (r * gain).clamp(-1.0, 1.0);
         let p = sl.abs().max(sr.abs());
@@ -510,32 +624,167 @@ fn convert_to_48k_stereo_i16(
 }
 
 #[inline]
-fn read_stereo_sample(src: &[u8], frame_idx: usize, ch: usize, is_float: bool) -> (f32, f32) {
-    if is_float {
-        let stride = ch * 4;
-        let base = frame_idx * stride;
-        if base + 4 > src.len() {
-            return (0.0, 0.0);
-        }
-        let l = f32::from_le_bytes([src[base], src[base + 1], src[base + 2], src[base + 3]]);
-        let r = if ch >= 2 && base + 8 <= src.len() {
-            f32::from_le_bytes([src[base + 4], src[base + 5], src[base + 6], src[base + 7]])
-        } else {
-            l
-        };
-        (l, r)
+fn read_stereo_sample(
+    src: &[u8],
+    frame_idx: usize,
+    ch: usize,
+    sample_format: SampleFormat,
+    bits: u16,
+) -> (f32, f32) {
+    let bps = if sample_format == SampleFormat::Float32 {
+        4
     } else {
-        let stride = ch * 2;
-        let base = frame_idx * stride;
-        if base + 2 > src.len() {
-            return (0.0, 0.0);
+        usize::from(bits.div_ceil(8)).clamp(1, 4)
+    };
+    let base = frame_idx * ch * bps;
+    let mut c = [0.0f32; 8];
+    for (i, v) in c.iter_mut().enumerate().take(ch.min(8)) {
+        let at = base + i * bps;
+        if at + bps > src.len() {
+            break;
         }
-        let l = i16::from_le_bytes([src[base], src[base + 1]]) as f32 / 32768.0;
-        let r = if ch >= 2 && base + 4 <= src.len() {
-            i16::from_le_bytes([src[base + 2], src[base + 3]]) as f32 / 32768.0
+        *v = if sample_format == SampleFormat::Float32 {
+            f32::from_le_bytes(src[at..at + 4].try_into().unwrap())
         } else {
-            l
+            read_pcm_sample(&src[at..at + bps], bits)
         };
-        (l, r)
+    }
+    if ch == 1 {
+        return (c[0], c[0]);
+    }
+    if ch <= 2 {
+        return (c[0], c[1]);
+    }
+    const K: f32 = 0.70710677;
+    let l = c[0] + c[2] * K + c[4] * K + c[6] * K;
+    let r = c[1] + c[2] * K + c[5] * K + c[7] * K;
+    (l.clamp(-1.0, 1.0), r.clamp(-1.0, 1.0))
+}
+
+#[inline]
+fn read_pcm_sample(bytes: &[u8], bits: u16) -> f32 {
+    match bits {
+        8 => (bytes[0] as f32 - 128.0) / 128.0,
+        16 if bytes.len() >= 2 => i16::from_le_bytes([bytes[0], bytes[1]]) as f32 / 32768.0,
+        24 if bytes.len() >= 3 => {
+            let sign = if bytes[2] & 0x80 != 0 { 0xff } else { 0 };
+            let value = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], sign]);
+            value as f32 / 8_388_608.0
+        }
+        32 if bytes.len() >= 4 => {
+            i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f32 / 2_147_483_648.0
+        }
+        _ => 0.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn sample_format_detects_pcm_float_and_extensible() {
+        unsafe {
+            let mut base = [0u8; 18];
+            let mut fmt = WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_IEEE_FLOAT,
+                nChannels: 2,
+                nSamplesPerSec: 48_000,
+                nAvgBytesPerSec: 384_000,
+                nBlockAlign: 8,
+                wBitsPerSample: 32,
+                cbSize: 0,
+            };
+            assert_eq!(
+                sample_format(&fmt, base.as_ptr().cast()),
+                SampleFormat::Float32
+            );
+            fmt.wFormatTag = WAVE_FORMAT_PCM as u16;
+            fmt.wBitsPerSample = 16;
+            assert_eq!(
+                sample_format(&fmt, base.as_ptr().cast()),
+                SampleFormat::Int16
+            );
+            fmt.wBitsPerSample = 24;
+            assert_eq!(
+                sample_format(&fmt, base.as_ptr().cast()),
+                SampleFormat::Int24
+            );
+            fmt.wBitsPerSample = 32;
+            assert_eq!(
+                sample_format(&fmt, base.as_ptr().cast()),
+                SampleFormat::Int32
+            );
+            let mut ext = [0u8; 40];
+            let f = windows::core::GUID::from_u128(0x00000003_0000_0010_8000_00AA00389B71);
+            let p = windows::core::GUID::from_u128(0x00000001_0000_0010_8000_00AA00389B71);
+            for (guid, expected) in [(f, SampleFormat::Float32), (p, SampleFormat::Int16)] {
+                fmt.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+                fmt.wBitsPerSample = 16;
+                fmt.cbSize = 22;
+                std::ptr::copy_nonoverlapping(
+                    (&fmt as *const WAVEFORMATEX).cast::<u8>(),
+                    ext.as_mut_ptr(),
+                    18,
+                );
+                std::ptr::copy_nonoverlapping(
+                    (&guid as *const windows::core::GUID).cast::<u8>(),
+                    ext.as_mut_ptr().add(24),
+                    16,
+                );
+                assert_eq!(sample_format(&fmt, ext.as_ptr().cast()), expected);
+            }
+            base[0] = 1;
+        }
+    }
+    #[test]
+    fn loopback_pacer_resyncs_after_long_gap() {
+        let mut pts = Some(100);
+        assert_eq!(resync_loopback_pacer(&mut pts, 2_000_101), 0);
+        assert_eq!(pts, Some(2_000_101));
+        assert_eq!(resync_loopback_pacer(&mut pts, 2_000_101 + 1_999_999), 8);
+    }
+    #[test]
+    fn pcm_sample_variants_decode() {
+        assert!((read_pcm_sample(&[0, 0, 0], 24)).abs() < 0.001);
+        assert_eq!(read_pcm_sample(&[0, 0], 16), 0.0);
+        assert_eq!(read_pcm_sample(&[0, 0, 0, 0], 32), 0.0);
+    }
+    #[test]
+    fn multichannel_downmix_includes_center_and_surround() {
+        let v: Vec<u8> = [0.0f32, 0.0, 0.5, 0.0, 0.5, 0.5, 0.0, 0.0]
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+        let (l, r) = read_stereo_sample(&v, 0, 6, SampleFormat::Float32, 32);
+        assert!(l > 0.7 && r > 0.3);
+        let (l7, r7) = read_stereo_sample(&v, 0, 8, SampleFormat::Float32, 32);
+        assert!(l7 >= l && r7 >= r);
+    }
+    #[test]
+    fn linear_resampling_runs_at_both_rates() {
+        for rate in [44_100, 96_000] {
+            let n = rate as usize / 100;
+            let mut input = Vec::new();
+            for i in 0..n {
+                let x = (i as f32 / n as f32) * 0.8;
+                input.extend(x.to_le_bytes());
+                input.extend(x.to_le_bytes());
+            }
+            let mut out = Vec::new();
+            let mut peak = 0.0;
+            convert_to_48k_stereo_i16(
+                &input,
+                n,
+                2,
+                rate,
+                SampleFormat::Float32,
+                32,
+                1.0,
+                &mut out,
+                &mut peak,
+            );
+            assert_eq!(out.len(), 480 * 4);
+            assert!(peak > 0.7);
+        }
     }
 }
