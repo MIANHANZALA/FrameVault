@@ -212,6 +212,14 @@ impl Mp4Muxer {
         entry.extend_from_slice(&0x0018u16.to_be_bytes()); // depth = 24
         entry.extend_from_slice(&(-1i16).to_be_bytes()); // pre_defined
         entry.extend_from_slice(&config_box);
+        // BT.709 primaries/transfer/matrix with limited-range Y'CbCr.
+        let mut color_payload = Vec::with_capacity(11);
+        color_payload.extend_from_slice(b"nclx");
+        color_payload.extend_from_slice(&1u16.to_be_bytes()); // colour_primaries: BT.709
+        color_payload.extend_from_slice(&1u16.to_be_bytes()); // transfer_characteristics: BT.709
+        color_payload.extend_from_slice(&1u16.to_be_bytes()); // matrix_coefficients: BT.709
+        color_payload.push(0); // full_range_flag = 0
+        entry.extend_from_slice(&make_box(b"colr", &color_payload));
 
         let mut stsd = Vec::with_capacity(16 + entry.len());
         stsd.extend_from_slice(&1u32.to_be_bytes()); // entry_count
@@ -615,6 +623,10 @@ mod tests {
         assert!(raw.windows(4).any(|w| w == b"moov"));
         assert!(raw.windows(4).any(|w| w == b"avcC"));
         assert!(raw.windows(4).any(|w| w == b"co64"));
+        let colr = raw.windows(4).position(|w| w == b"colr").unwrap();
+        assert_eq!(&raw[colr + 4..colr + 8], b"nclx");
+        assert_eq!(&raw[colr + 8..colr + 14], &[0, 1, 0, 1, 0, 1]);
+        assert_eq!(raw[colr + 14], 0); // limited-range flag
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

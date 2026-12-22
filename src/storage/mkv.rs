@@ -245,6 +245,12 @@ fn build_tracks_element(config: &MuxConfig) -> Vec<u8> {
     let mut video_info = Vec::with_capacity(24);
     write_ebml_uint(&mut video_info, 0xB0, u64::from(config.width));
     write_ebml_uint(&mut video_info, 0xBA, u64::from(config.height));
+    let mut color = Vec::with_capacity(24);
+    write_ebml_uint(&mut color, 0x55B1, 1); // MatrixCoefficients: BT.709
+    write_ebml_uint(&mut color, 0x55B9, 1); // Range: broadcast/limited
+    write_ebml_uint(&mut color, 0x55BA, 1); // TransferCharacteristics: BT.709
+    write_ebml_uint(&mut color, 0x55BB, 1); // Primaries: BT.709
+    video_info.extend_from_slice(&make_ebml_element(0x55B0, &color)); // Colour
     vt.extend_from_slice(&make_ebml_element(0xE0, &video_info));
     tracks.extend_from_slice(&make_ebml_element(0xAE, &vt));
 
@@ -394,6 +400,15 @@ mod tests {
         assert_eq!(&raw[0..4], &[0x1A, 0x45, 0xDF, 0xA3]);
         assert!(raw.windows(8).any(|w| w == b"matroska"));
         assert!(raw.windows(10).any(|w| w == b"FrameVault"));
+        // Video Colour metadata: BT.709 matrix, limited range, transfer and primaries.
+        for encoded in [
+            &[0x55, 0xB1, 0x81, 0x01][..], // MatrixCoefficients
+            &[0x55, 0xB9, 0x81, 0x01][..], // Range
+            &[0x55, 0xBA, 0x81, 0x01][..], // TransferCharacteristics
+            &[0x55, 0xBB, 0x81, 0x01][..], // Primaries
+        ] {
+            assert!(raw.windows(encoded.len()).any(|w| w == encoded));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

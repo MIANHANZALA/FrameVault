@@ -5,9 +5,9 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice,
     ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
     ID3D11VideoProcessorOutputView, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
-    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_STREAM,
-    D3D11_VIDEO_USAGE_OPTIMAL_SPEED, D3D11_VPIV_DIMENSION_TEXTURE2D,
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_OPTIMAL_SPEED, D3D11_VPIV_DIMENSION_TEXTURE2D,
     D3D11_VPOV_DIMENSION_TEXTURE2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_RATIONAL;
@@ -90,6 +90,23 @@ impl D3dVideoConverter {
                 0,
                 D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
             );
+            // Disable driver auto-contrast/color enhancements so recordings match the screen.
+            video_context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+            // Capture textures are full-range 0-255 sRGB BGRA; encoded NV12 is studio/limited BT.709.
+            // D3D11_VIDEO_PROCESSOR_COLOR_SPACE bit order:
+            //   bit 0: Usage (0=playback)
+            //   bit 1: RGB_Range (0=full 0-255, 1=limited 16-235)
+            //   bit 2: YCbCr_Matrix (0=BT.601, 1=BT.709)
+            //   bit 3: YCbCr_xvYCC (0=conventional)
+            //   bits 4..5: Nominal_Range (1=16-235 studio, 2=0-255 full)
+            let input_color_space = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                _bitfield: (1 << 2) | (2 << 4), // 0x24: full-range 0-255 RGB, BT.709
+            };
+            let output_color_space = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                _bitfield: (1 << 2) | (1 << 4), // 0x14: studio/limited 16-235 YCbCr, BT.709
+            };
+            video_context.VideoProcessorSetStreamColorSpace(&processor, 0, &input_color_space);
+            video_context.VideoProcessorSetOutputColorSpace(&processor, &output_color_space);
             video_context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&src_rect));
             video_context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&dst_rect));
             video_context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&dst_rect));
