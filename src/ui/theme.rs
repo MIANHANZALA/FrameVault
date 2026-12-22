@@ -7,39 +7,64 @@ use windows::Win32::UI::Shell::{
     FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
 };
 
-// Exact palette matching approved FrameVault-UI.html
-pub const BG_APP: D2D1_COLOR_F = rgb(0x0D, 0x0F, 0x12);
-pub const BG_CHROME: D2D1_COLOR_F = rgb(0x12, 0x15, 0x19);
-pub const BG_PANEL: D2D1_COLOR_F = rgb(0x16, 0x1A, 0x20);
-pub const BG_PANEL_HOVER: D2D1_COLOR_F = rgb(0x1B, 0x20, 0x27);
-pub const BG_INPUT: D2D1_COLOR_F = rgb(0x1C, 0x21, 0x28);
-pub const BG_ELEVATED: D2D1_COLOR_F = rgb(0x20, 0x26, 0x2F);
-pub const BORDER: D2D1_COLOR_F = rgb(0x26, 0x2C, 0x36);
-pub const BORDER_SUBTLE: D2D1_COLOR_F = rgb(0x1E, 0x24, 0x2D);
-pub const BORDER_STRONG: D2D1_COLOR_F = rgb(0x3A, 0x43, 0x52);
+// Layered deep charcoal/obsidian surface hierarchy
+pub const BG_APP: D2D1_COLOR_F = rgb(0x0B, 0x0D, 0x10);
+pub const BG_CHROME: D2D1_COLOR_F = rgb(0x0F, 0x12, 0x16);
+pub const BG_PANEL: D2D1_COLOR_F = rgb(0x14, 0x18, 0x1E);
+pub const BG_PANEL_HOVER: D2D1_COLOR_F = rgb(0x19, 0x1E, 0x26);
+pub const BG_INPUT: D2D1_COLOR_F = rgb(0x10, 0x14, 0x1A);
+pub const BG_ELEVATED: D2D1_COLOR_F = rgb(0x1E, 0x24, 0x2D);
+pub const BG_ELEVATED_HOVER: D2D1_COLOR_F = rgb(0x25, 0x2C, 0x37);
 
-pub const TEXT_PRIMARY: D2D1_COLOR_F = rgb(0xE8, 0xEC, 0xEF);
-pub const TEXT_SECONDARY: D2D1_COLOR_F = rgb(0x9A, 0xA5, 0xB1);
-pub const TEXT_MUTED: D2D1_COLOR_F = rgb(0x6C, 0x77, 0x85);
-pub const TEXT_DARK: D2D1_COLOR_F = rgb(0x0B, 0x12, 0x00);
+// Refined translucent hairlines & borders
+pub const BORDER_SUBTLE: D2D1_COLOR_F = rgba(255, 255, 255, 0.06);
+pub const BORDER: D2D1_COLOR_F = rgba(255, 255, 255, 0.10);
+pub const BORDER_STRONG: D2D1_COLOR_F = rgba(255, 255, 255, 0.18);
+
+// Typography hierarchy
+pub const TEXT_PRIMARY: D2D1_COLOR_F = rgb(0xEC, 0xF0, 0xF4);
+pub const TEXT_SECONDARY: D2D1_COLOR_F = rgb(0x9A, 0xA6, 0xB5);
+pub const TEXT_MUTED: D2D1_COLOR_F = rgb(0x66, 0x72, 0x82);
+pub const TEXT_DARK: D2D1_COLOR_F = rgb(0x0A, 0x12, 0x00);
 pub const WHITE: D2D1_COLOR_F = rgb(0xFF, 0xFF, 0xFF);
 
+// Selective NVIDIA green (#76B900) accents
 pub const ACCENT: D2D1_COLOR_F = rgb(0x76, 0xB9, 0x00);
-pub const ACCENT_HOVER: D2D1_COLOR_F = rgb(0x84, 0xCC, 0x0A);
-pub const ACCENT_SOFT: D2D1_COLOR_F = rgba(0x76, 0xB9, 0x00, 0.14);
-pub const ACCENT_BORDER: D2D1_COLOR_F = rgba(0x76, 0xB9, 0x00, 0.40);
+pub const ACCENT_HOVER: D2D1_COLOR_F = rgb(0x86, 0xCF, 0x08);
+pub const ACCENT_PRESSED: D2D1_COLOR_F = rgb(0x64, 0x9E, 0x00);
+pub const ACCENT_SOFT: D2D1_COLOR_F = rgba(0x76, 0xB9, 0x00, 0.12);
+pub const ACCENT_BORDER: D2D1_COLOR_F = rgba(0x76, 0xB9, 0x00, 0.36);
 
+// Semantic status colors
 pub const REC: D2D1_COLOR_F = rgb(0xE5, 0x48, 0x4D);
-pub const REC_SOFT: D2D1_COLOR_F = rgba(0xE5, 0x48, 0x4D, 0.14);
-pub const REC_BORDER: D2D1_COLOR_F = rgba(0xE5, 0x48, 0x4D, 0.45);
+pub const REC_HOVER: D2D1_COLOR_F = rgb(0xEE, 0x5A, 0x5E);
+pub const REC_PRESSED: D2D1_COLOR_F = rgb(0xC9, 0x3A, 0x3E);
+pub const REC_SOFT: D2D1_COLOR_F = rgba(0xE5, 0x48, 0x4D, 0.12);
+pub const REC_BORDER: D2D1_COLOR_F = rgba(0xE5, 0x48, 0x4D, 0.40);
 pub const REC_TEXT: D2D1_COLOR_F = rgb(0xFF, 0xC4, 0xC6);
 
-pub const AMBER: D2D1_COLOR_F = rgb(0xD9, 0x9B, 0x26);
-pub const AMBER_SOFT: D2D1_COLOR_F = rgba(0xD9, 0x9B, 0x26, 0.14);
+pub const AMBER: D2D1_COLOR_F = rgb(0xE5, 0xA9, 0x3B);
+pub const AMBER_SOFT: D2D1_COLOR_F = rgba(0xE5, 0xA9, 0x3B, 0.12);
+pub const AMBER_BORDER: D2D1_COLOR_F = rgba(0xE5, 0xA9, 0x3B, 0.40);
 
-pub const TOGGLE_OFF_TRACK: D2D1_COLOR_F = rgb(0x20, 0x26, 0x2F);
-pub const TOGGLE_OFF_BORDER: D2D1_COLOR_F = rgb(0x3A, 0x43, 0x52);
-pub const TOGGLE_OFF_THUMB: D2D1_COLOR_F = rgb(0xA8, 0xB3, 0xC0);
+pub const TOGGLE_OFF_TRACK: D2D1_COLOR_F = rgb(0x1E, 0x24, 0x2D);
+pub const TOGGLE_OFF_BORDER: D2D1_COLOR_F = rgba(255, 255, 255, 0.16);
+pub const TOGGLE_OFF_THUMB: D2D1_COLOR_F = rgb(0x9A, 0xA6, 0xB5);
+
+// Spacing & Radii Design System Tokens (DIPs)
+#[allow(dead_code)]
+pub const SPACE_XS: f32 = 4.0;
+pub const SPACE_SM: f32 = 8.0;
+pub const SPACE_MD: f32 = 12.0;
+pub const SPACE_LG: f32 = 16.0;
+pub const SPACE_XL: f32 = 24.0;
+
+pub const RADIUS_SM: f32 = 5.0;
+pub const RADIUS_MD: f32 = 8.0;
+#[allow(dead_code)]
+pub const RADIUS_LG: f32 = 10.0;
+
+pub const CTRL_H: f32 = 30.0;
 
 pub const fn rgb(r: u8, g: u8, b: u8) -> D2D1_COLOR_F {
     D2D1_COLOR_F {
@@ -56,6 +81,15 @@ pub const fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
         g: g as f32 / 255.0,
         b: b as f32 / 255.0,
         a,
+    }
+}
+
+pub const fn with_alpha(c: D2D1_COLOR_F, alpha_mul: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: c.r,
+        g: c.g,
+        b: c.b,
+        a: c.a * alpha_mul,
     }
 }
 

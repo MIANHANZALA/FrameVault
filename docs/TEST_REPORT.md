@@ -82,3 +82,19 @@
     - Replay C (+10s inside 300s window, MP4): `gen 2->3 | dur=10.01s | 2,874,227 bytes | distinct=true | A_unchanged=true | gen_advanced=true` — MF verified `1920×1080, video=5, audio=5`
     - Replay D (async MKV cut): returned immediately (`new_gen=4`), finalized `dur=6.01s | 1,675,512 bytes`
 - **Additional UI fix (`src/ui/mod.rs`)**: Added `EditField::ReplayBitrate` to `is_replay` in `handle_edit_keydown`, wired `WM_REPLAY_SAVE_DONE = 0x8000 + 47` for non-blocking background save notifications (`"{filename} — New replay buffer started"`).
+
+---
+
+## Complete UI/UX Redesign & Global Settings Toast System (2026-12-23)
+
+- **Design System (`src/ui/theme.rs`)**: Layered obsidian surfaces (`#0B0D10` / `#0F1216` / `#14181E`), translucent hairlines, selective NVIDIA `#76B900` accents, semantic states, and spacing/radius tokens.
+- **Reusable In-App Toast System (`src/ui/toast.rs`)**:
+  - `ToastLevel::{Success, Warning, Error}`, deduplication within `1500 ms`, vertical non-overlapping stack capped at `4`, cubic ease-out slide-in (`180 ms`) and fade-out (`220 ms`), auto-dismiss after `3.0 s`, manual `×` dismiss, zero background timer when idle.
+  - Wired to `apply_and_notify()` so notifications fire **only after `save_settings()` succeeds** (never on no-op selection, never on un-applied `Custom` preset switch, and `Error` toast if persistence fails).
+- **All 5 Screens Redesigned (`src/ui/mod.rs`)**:
+  - Grouped cards with section headers and hairlines, Direct2D vector nav icons, recessed segmented pill controls, clickable audio volume tracks + live peak meters, DPI-scaled initial window (`1180×780 DIP`), mouse-wheel scroll (`WM_MOUSEWHEEL`), hand cursor (`WM_SETCURSOR`), pressed button feedback, and compact bottom-pinned **NVIDIA GPU & System Telemetry Card**.
+  - Added `--capture-ui <dir>` CLI flag for deterministic PNG verification across all 5 views (`docs/screenshots/{dashboard,replay,recording,audio,general}.png`).
+- **Verification**:
+  - `cargo fmt --check`, `cargo test` (**`30 passed; 0 failed`**), `cargo clippy --all-targets`, `cargo build --release --bin framevault`, `cargo build --release --bin framevault-setup --features embed-exe` — all exit `0`.
+  - Visually inspected all 5 captured PNGs — zero clipping, zero overlap, live RTX 4070 telemetry, and stacked top-right notifications verified.
+  - Live RTX 4070 `--self-test` passed with zero regressions across screenshot, H.264/HEVC/AV1 recording, Replay A/B/C/D hard boundaries, Media Foundation video+audio verification, and bottom-right popup geometry (`inside_work_area=true` at `144 DPI`).

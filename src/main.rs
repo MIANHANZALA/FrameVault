@@ -36,6 +36,18 @@ fn main() {
         return;
     }
 
+    if let Some(pos) = args.iter().position(|a| a == "--capture-ui") {
+        let out_dir = args
+            .get(pos + 1)
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("docs/screenshots"));
+        if let Err(err) = ui::capture_ui_screenshots(&out_dir) {
+            eprintln!("UI capture failed: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     if args.iter().any(|a| a == "--benchmark") {
         attach_parent_console();
         init_console_tracing();
