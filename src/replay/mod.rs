@@ -1,8 +1,11 @@
 use crate::audio::{AudioSession, SharedAudioControls};
-use crate::capture::{find_display, DisplayCapture, OptimusFrameBridge};
+use crate::capture::{
+    display::luid_eq, find_display, probe_cross_adapter_shared, DisplayCapture, OptimusFrameBridge,
+    OptimusReadbackStage, OptimusUploadStage,
+};
 use crate::encoder::{create_nvidia_d3d11_device, EncoderConfig, NvencEncoder};
 use crate::error::{FrameVaultError, Result};
-use crate::performance::{HighResTimerGuard, PerfCounters, QpcClock};
+use crate::performance::{FramePacer, HighResTimerGuard, PaceWait, PerfCounters, QpcClock};
 use crate::settings::{replay_buffer_dir, AppSettings, ContainerFormat, VideoCodec};
 use crate::storage::{
     create_muxer, ensure_disk_space, generate_capture_filename, AudioPacket, AudioTrackConfig,
@@ -23,6 +26,20 @@ const SEGMENT_DURATION_SEC: u64 = 5;
 const SEG_MAGIC: &[u8; 4] = b"FVSG";
 const TAG_VIDEO: u8 = 1;
 const TAG_AUDIO: u8 = 2;
+const REPLAY_OPTIMUS_POOL_SIZE: usize = 3;
+const REPLAY_OPTIMUS_QUEUE_CAP: usize = 2;
+
+enum ReplayFrame {
+    Pixels {
+        data: Vec<u8>,
+        pts_100ns: u64,
+        captured_us: u64,
+    },
+    Static {
+        pts_100ns: u64,
+        captured_us: u64,
+    },
+}
 
 /// Metadata returned when an Instant Replay generation is saved.
 #[derive(Debug, Clone)]
@@ -466,15 +483,17 @@ fn run_replay_loop(
 ) -> Result<()> {
     let disp = find_display(&settings.selected_display)?;
     let (nv_device, nv_context, nv_name, nv_luid, _vram) = create_nvidia_d3d11_device()?;
+    let same_adapter = luid_eq(disp.adapter_luid, nv_luid);
     info!(
         monitor = %disp.device_name,
         nv_gpu = %nv_name,
+        optimus = !same_adapter,
         duration_sec = settings.replay.duration_sec,
         bitrate_mbps = settings.replay.bitrate_mbps,
         "Starting Instant Replay engine"
     );
 
-    let mut capture = DisplayCapture::open(disp)?;
+    let capture = DisplayCapture::open(disp)?;
     let in_w = capture.width();
     let in_h = capture.height();
     let (out_w, out_h) = settings.replay.resolution.resolve(
@@ -484,18 +503,6 @@ fn run_replay_loop(
         settings.replay.custom_height,
     );
     let target_fps = settings.replay.fps.resolve(settings.replay.custom_fps);
-    let frame_interval_us = 1_000_000u64 / u64::from(target_fps.max(1));
-
-    let mut bridge = OptimusFrameBridge::new(
-        capture.display.adapter_luid,
-        nv_luid,
-        capture.device().clone(),
-        capture.context().clone(),
-        nv_device.clone(),
-        nv_context.clone(),
-        in_w,
-        in_h,
-    )?;
 
     let mut encoder = NvencEncoder::new(
         &nv_device,
@@ -547,9 +554,6 @@ fn run_replay_loop(
     let mut seg_bytes = 0u64;
     let mut seg_started = Instant::now();
     let mut need_idr = true;
-    let mut next_frame_us = 0u64;
-    let mut last_tex_opt = None;
-    let mut frame_dirty = false;
     let mut have_encoded_once = false;
     let mut audio_min_pts_100ns = 0u64;
     let mut deferred_audio: VecDeque<AudioPacket> = VecDeque::new();
@@ -660,6 +664,156 @@ fn run_replay_loop(
             let _ = req.reply_tx.send(cut_res);
         };
 
+    // Helper to handle a captured/encoded packet and manage segment rotation.
+    let mut cap_join: Option<JoinHandle<()>> = None;
+    let mut frame_rx_opt: Option<Receiver<ReplayFrame>> = None;
+    let mut pool_tx_opt: Option<Sender<Vec<u8>>> = None;
+    let mut uploader_opt: Option<OptimusUploadStage> = None;
+    let mut direct_cap_opt: Option<DisplayCapture> = None;
+    let mut direct_bridge_opt: Option<OptimusFrameBridge> = None;
+    let mut direct_pacer_opt: Option<FramePacer> = None;
+    let mut direct_last_tex = None;
+    let mut direct_dirty = false;
+
+    if same_adapter {
+        direct_bridge_opt = Some(OptimusFrameBridge::new(
+            capture.display.adapter_luid,
+            nv_luid,
+            capture.device().clone(),
+            capture.context().clone(),
+            nv_device.clone(),
+            nv_context.clone(),
+            in_w,
+            in_h,
+        )?);
+        direct_cap_opt = Some(capture);
+        direct_pacer_opt = Some(FramePacer::new(target_fps, clock.elapsed_100ns()));
+    } else {
+        let shared_probe = probe_cross_adapter_shared(capture.device(), in_w, in_h);
+        info!(
+            cross_adapter_shared_supported = shared_probe,
+            mode = "PipelinedStaging",
+            target_fps,
+            "Starting pipelined Optimus Instant Replay"
+        );
+        uploader_opt = Some(OptimusUploadStage::new(nv_device, nv_context, in_w, in_h)?);
+        let (frame_tx, frame_rx) = bounded::<ReplayFrame>(REPLAY_OPTIMUS_QUEUE_CAP);
+        let (pool_tx, pool_rx) = bounded::<Vec<u8>>(REPLAY_OPTIMUS_POOL_SIZE);
+        let frame_bytes = (in_w as usize) * (in_h as usize) * 4;
+        for _ in 0..REPLAY_OPTIMUS_POOL_SIZE {
+            let _ = pool_tx.send(vec![0u8; frame_bytes]);
+        }
+        let sf_cap = Arc::clone(&stop_flag);
+        let ctr_cap = Arc::clone(&counters);
+        let ptx_cap = pool_tx.clone();
+        cap_join = Some(
+            thread::Builder::new()
+                .name("fv-rep-cap".into())
+                .spawn(move || {
+                    let mut cap = capture;
+                    let mut readback = match OptimusReadbackStage::new(
+                        cap.device().clone(),
+                        cap.context().clone(),
+                        in_w,
+                        in_h,
+                    ) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            warn!("Replay readback init failed: {e}");
+                            return;
+                        }
+                    };
+                    let mut pacer = FramePacer::new(target_fps, clock.elapsed_100ns());
+                    let mut last_tex_opt = None;
+                    let mut frame_dirty = false;
+                    let mut sent_once = false;
+
+                    while !sf_cap.load(Ordering::Relaxed) {
+                        match pacer.pace(&clock) {
+                            PaceWait::DxgiWaitMs(ms) => {
+                                match cap.acquire_frame(ms) {
+                                    Ok(Some(tex)) => {
+                                        last_tex_opt = Some(tex);
+                                        frame_dirty = true;
+                                    }
+                                    Ok(None) => {}
+                                    Err(e) if e.is_recoverable_capture_error() => {
+                                        let _ = cap.recover();
+                                        last_tex_opt = None;
+                                        frame_dirty = false;
+                                        pacer.reset(clock.elapsed_100ns());
+                                        thread::sleep(Duration::from_millis(80));
+                                    }
+                                    Err(_) => break,
+                                }
+                                continue;
+                            }
+                            PaceWait::WaitedPrecision => {
+                                if let Ok(Some(tex)) = cap.acquire_frame(0) {
+                                    last_tex_opt = Some(tex);
+                                    frame_dirty = true;
+                                }
+                                continue;
+                            }
+                            PaceWait::Ready => {}
+                        }
+                        let missed = pacer.advance(clock.elapsed_100ns());
+                        if missed > 0 {
+                            ctr_cap.dropped_frames.fetch_add(missed, Ordering::Relaxed);
+                        }
+                        if let Ok(Some(tex)) = cap.acquire_frame(0) {
+                            last_tex_opt = Some(tex);
+                            frame_dirty = true;
+                        }
+                        let pts_100ns = clock.elapsed_100ns();
+                        let captured_us = clock.elapsed_us();
+                        if frame_dirty || !sent_once {
+                            let Some(ref tex) = last_tex_opt else {
+                                continue;
+                            };
+                            let Ok(mut buf) = pool_rx.try_recv() else {
+                                ctr_cap.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            };
+                            match readback.readback_into(tex, &mut buf) {
+                                Ok(true) => {
+                                    frame_dirty = false;
+                                    sent_once = true;
+                                    ctr_cap.captured_frames.fetch_add(1, Ordering::Relaxed);
+                                    if let Err(err) = frame_tx.try_send(ReplayFrame::Pixels {
+                                        data: buf,
+                                        pts_100ns,
+                                        captured_us,
+                                    }) {
+                                        if let ReplayFrame::Pixels { data, .. } = err.into_inner() {
+                                            let _ = ptx_cap.try_send(data);
+                                        }
+                                        ctr_cap.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                                Ok(false) => {
+                                    let _ = ptx_cap.try_send(buf);
+                                }
+                                Err(_) => {
+                                    let _ = ptx_cap.try_send(buf);
+                                    ctr_cap.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                        } else {
+                            ctr_cap.captured_frames.fetch_add(1, Ordering::Relaxed);
+                            ctr_cap.duplicated_frames.fetch_add(1, Ordering::Relaxed);
+                            let _ = frame_tx.try_send(ReplayFrame::Static {
+                                pts_100ns,
+                                captured_us,
+                            });
+                        }
+                    }
+                })?,
+        );
+        frame_rx_opt = Some(frame_rx);
+        pool_tx_opt = Some(pool_tx);
+    }
+
     while !stop_flag.load(Ordering::Relaxed) {
         if let Ok(req) = cut_rx.try_recv() {
             handle_boundary_cut(
@@ -704,63 +858,139 @@ fn run_replay_loop(
             }
         }
 
-        let now_us = clock.elapsed_us();
-        if now_us < next_frame_us {
-            let wait_ms = ((next_frame_us - now_us) / 1000).clamp(1, 8) as u32;
-            match capture.acquire_frame(wait_ms) {
-                Ok(Some(tex)) => {
-                    last_tex_opt = Some(tex);
-                    frame_dirty = true;
+        let (pts, captured_us, encode_res) =
+            if let (Some(frame_rx), Some(uploader), Some(pool_tx)) = (
+                frame_rx_opt.as_ref(),
+                uploader_opt.as_mut(),
+                pool_tx_opt.as_ref(),
+            ) {
+                let frame = match frame_rx.recv_timeout(Duration::from_millis(6)) {
+                    Ok(f) => f,
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                };
+                let should_rotate =
+                    seg_writer.is_none() || seg_started.elapsed().as_secs() >= SEGMENT_DURATION_SEC;
+                if should_rotate {
+                    need_idr = true;
                 }
-                Ok(None) => {}
-                Err(e) if e.is_recoverable_capture_error() => {
-                    let _ = capture.recover();
-                    last_tex_opt = None;
-                    frame_dirty = false;
-                    thread::sleep(Duration::from_millis(120));
-                    continue;
-                }
-                Err(_) => break,
-            }
-            continue;
-        }
-
-        next_frame_us = now_us + frame_interval_us;
-
-        if let Ok(Some(tex)) = capture.acquire_frame(0) {
-            last_tex_opt = Some(tex);
-            frame_dirty = true;
-        }
-
-        let should_rotate =
-            seg_writer.is_none() || seg_started.elapsed().as_secs() >= SEGMENT_DURATION_SEC;
-        if should_rotate {
-            need_idr = true;
-        }
-
-        let nv_tex_opt = if frame_dirty || !have_encoded_once {
-            if let Some(ref tex) = last_tex_opt {
-                match bridge.transfer(tex) {
-                    Ok(nv_tex) => {
-                        frame_dirty = false;
-                        Some(nv_tex)
+                match frame {
+                    ReplayFrame::Pixels {
+                        data,
+                        pts_100ns,
+                        captured_us,
+                    } => {
+                        let tex_res = uploader.upload(&data);
+                        let _ = pool_tx.try_send(data);
+                        match tex_res {
+                            Ok(tex) => (
+                                pts_100ns,
+                                captured_us,
+                                encoder.encode_frame_opt(Some(tex), pts_100ns, need_idr),
+                            ),
+                            Err(_) => {
+                                counters.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
+                        }
                     }
-                    Err(_) => {
-                        counters.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                    ReplayFrame::Static {
+                        pts_100ns,
+                        captured_us,
+                    } => {
+                        if !have_encoded_once {
+                            continue;
+                        }
+                        (
+                            pts_100ns,
+                            captured_us,
+                            encoder.encode_frame_opt(None, pts_100ns, need_idr),
+                        )
+                    }
+                }
+            } else if let (Some(cap), Some(bridge), Some(pacer)) = (
+                direct_cap_opt.as_mut(),
+                direct_bridge_opt.as_mut(),
+                direct_pacer_opt.as_mut(),
+            ) {
+                match pacer.pace(&clock) {
+                    PaceWait::DxgiWaitMs(ms) => {
+                        match cap.acquire_frame(ms) {
+                            Ok(Some(tex)) => {
+                                direct_last_tex = Some(tex);
+                                direct_dirty = true;
+                            }
+                            Ok(None) => {}
+                            Err(e) if e.is_recoverable_capture_error() => {
+                                let _ = cap.recover();
+                                direct_last_tex = None;
+                                direct_dirty = false;
+                                pacer.reset(clock.elapsed_100ns());
+                                thread::sleep(Duration::from_millis(80));
+                            }
+                            Err(_) => break,
+                        }
                         continue;
                     }
+                    PaceWait::WaitedPrecision => {
+                        if let Ok(Some(tex)) = cap.acquire_frame(0) {
+                            direct_last_tex = Some(tex);
+                            direct_dirty = true;
+                        }
+                        continue;
+                    }
+                    PaceWait::Ready => {}
                 }
+                let missed = pacer.advance(clock.elapsed_100ns());
+                if missed > 0 {
+                    counters.dropped_frames.fetch_add(missed, Ordering::Relaxed);
+                }
+                if let Ok(Some(tex)) = cap.acquire_frame(0) {
+                    direct_last_tex = Some(tex);
+                    direct_dirty = true;
+                }
+                let should_rotate =
+                    seg_writer.is_none() || seg_started.elapsed().as_secs() >= SEGMENT_DURATION_SEC;
+                if should_rotate {
+                    need_idr = true;
+                }
+                let cap_us = clock.elapsed_us();
+                let nv_tex_opt = if direct_dirty || !have_encoded_once {
+                    if let Some(ref tex) = direct_last_tex {
+                        match bridge.transfer(tex) {
+                            Ok(nv_tex) => {
+                                direct_dirty = false;
+                                Some(nv_tex)
+                            }
+                            Err(_) => {
+                                counters.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
+                        }
+                    } else {
+                        continue;
+                    }
+                } else {
+                    counters.duplicated_frames.fetch_add(1, Ordering::Relaxed);
+                    None
+                };
+                counters.captured_frames.fetch_add(1, Ordering::Relaxed);
+                let pts_100ns = clock.elapsed_100ns();
+                (
+                    pts_100ns,
+                    cap_us,
+                    encoder.encode_frame_opt(nv_tex_opt, pts_100ns, need_idr),
+                )
             } else {
-                continue;
-            }
-        } else {
-            None
-        };
+                break;
+            };
 
-        counters.captured_frames.fetch_add(1, Ordering::Relaxed);
-        let pts = clock.elapsed_100ns();
-        if let Ok(Some(pkt)) = encoder.encode_frame_opt(nv_tex_opt, pts, need_idr) {
+        let _ = pts;
+        let should_rotate =
+            seg_writer.is_none() || seg_started.elapsed().as_secs() >= SEGMENT_DURATION_SEC;
+        if let Ok(Some(pkt)) = encode_res {
             have_encoded_once = true;
+            counters.record_latency_us(clock.elapsed_us().saturating_sub(captured_us));
             counters.encoded_frames.fetch_add(1, Ordering::Relaxed);
             if pkt.is_keyframe && should_rotate {
                 finalize_seg(
@@ -803,6 +1033,10 @@ fn run_replay_loop(
         }
     }
 
+    drop(frame_rx_opt);
+    if let Some(cj) = cap_join.take() {
+        let _ = cj.join();
+    }
     finalize_seg(
         &mut seg_writer,
         &seg_path,

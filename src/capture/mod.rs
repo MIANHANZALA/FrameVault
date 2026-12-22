@@ -4,7 +4,9 @@ pub mod optimus;
 pub mod wgc;
 
 pub use display::{enumerate_displays, find_display, DisplayInfo};
-pub use optimus::OptimusFrameBridge;
+pub use optimus::{
+    probe_cross_adapter_shared, OptimusFrameBridge, OptimusReadbackStage, OptimusUploadStage,
+};
 
 use crate::capture::dxgi::DxgiCapturer;
 use crate::capture::wgc::WgcCapturer;

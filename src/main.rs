@@ -48,6 +48,13 @@ fn main() {
         return;
     }
 
+    if args.iter().any(|a| a == "--benchmark-highfps") {
+        attach_parent_console();
+        init_console_tracing();
+        run_benchmark_highfps();
+        return;
+    }
+
     if args.iter().any(|a| a == "--benchmark") {
         attach_parent_console();
         init_console_tracing();
@@ -641,6 +648,319 @@ fn run_benchmark() {
 
     let _ = std::fs::remove_dir_all(&test_dir);
     println!("=== BENCHMARK COMPLETE ===");
+}
+
+struct Mp4TimingStats {
+    video_frames: usize,
+    video_dur_s: f64,
+    audio_dur_s: f64,
+    av_sync_ms: f64,
+    avg_fps: f64,
+    p50_ms: f64,
+    p95_ms: f64,
+    max_ms: f64,
+}
+
+fn analyze_mp4_timings(path: &std::path::Path) -> Option<Mp4TimingStats> {
+    let data = std::fs::read(path).ok()?;
+    // Locate top-level `moov` box.
+    let mut pos = 0usize;
+    let mut moov: &[u8] = &[];
+    while pos + 8 <= data.len() {
+        let mut sz = u32::from_be_bytes(data[pos..pos + 4].try_into().ok()?) as usize;
+        let typ = &data[pos + 4..pos + 8];
+        let hdr_len = if sz == 1 && pos + 16 <= data.len() {
+            sz = u64::from_be_bytes(data[pos + 8..pos + 16].try_into().ok()?) as usize;
+            16
+        } else {
+            8
+        };
+        if sz < hdr_len || pos + sz > data.len() {
+            break;
+        }
+        if typ == b"moov" {
+            moov = &data[pos + hdr_len..pos + sz];
+            break;
+        }
+        pos += sz;
+    }
+    if moov.is_empty() {
+        return None;
+    }
+
+    fn find_boxes<'a>(buf: &'a [u8], target: &[u8; 4], out: &mut Vec<&'a [u8]>) {
+        let mut i = 0usize;
+        while i + 8 <= buf.len() {
+            let sz = u32::from_be_bytes(buf[i..i + 4].try_into().unwrap_or([0; 4])) as usize;
+            if sz < 8 || i + sz > buf.len() {
+                break;
+            }
+            let typ = &buf[i + 4..i + 8];
+            let body = &buf[i + 8..i + sz];
+            if typ == target {
+                out.push(body);
+            } else if matches!(typ, b"trak" | b"mdia" | b"minf" | b"stbl") {
+                find_boxes(body, target, out);
+            }
+            i += sz;
+        }
+    }
+
+    let mut mdhds = Vec::new();
+    find_boxes(moov, b"mdhd", &mut mdhds);
+    let mut track_durs = Vec::new();
+    for m in mdhds {
+        if m.len() < 20 {
+            continue;
+        }
+        let ver = m[0];
+        let (ts, dur) = if ver == 0 && m.len() >= 20 {
+            (
+                u32::from_be_bytes(m[12..16].try_into().unwrap_or([0; 4])) as f64,
+                u32::from_be_bytes(m[16..20].try_into().unwrap_or([0; 4])) as f64,
+            )
+        } else if ver == 1 && m.len() >= 32 {
+            (
+                u32::from_be_bytes(m[20..24].try_into().unwrap_or([0; 4])) as f64,
+                u64::from_be_bytes(m[24..32].try_into().unwrap_or([0; 8])) as f64,
+            )
+        } else {
+            continue;
+        };
+        if ts > 0.0 {
+            track_durs.push(dur / ts);
+        }
+    }
+    let video_dur_s = track_durs.first().copied().unwrap_or(0.0);
+    let audio_dur_s = track_durs.get(1).copied().unwrap_or(video_dur_s);
+    let av_sync_ms = (video_dur_s - audio_dur_s).abs() * 1000.0;
+
+    let mut sttss = Vec::new();
+    find_boxes(moov, b"stts", &mut sttss);
+    let stts = sttss.first()?;
+    if stts.len() < 8 {
+        return None;
+    }
+    let count = u32::from_be_bytes(stts[4..8].try_into().ok()?) as usize;
+    let mut durs_ms = Vec::new();
+    let mut total_dur_ticks = 0u64;
+    for k in 0..count {
+        let off = 8 + k * 8;
+        if off + 8 > stts.len() {
+            break;
+        }
+        let sc = u32::from_be_bytes(stts[off..off + 4].try_into().ok()?);
+        let sd = u32::from_be_bytes(stts[off + 4..off + 8].try_into().ok()?);
+        total_dur_ticks += u64::from(sc) * u64::from(sd);
+        for _ in 0..sc {
+            durs_ms.push(sd as f64 / 90.0);
+        }
+    }
+    if durs_ms.is_empty() || total_dur_ticks == 0 {
+        return None;
+    }
+    let avg_fps = durs_ms.len() as f64 / (total_dur_ticks as f64 / 90_000.0);
+    durs_ms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let p50_ms = durs_ms[durs_ms.len() / 2];
+    let p95_ms = durs_ms[(durs_ms.len() * 95 / 100).min(durs_ms.len() - 1)];
+    let max_ms = *durs_ms.last().unwrap_or(&0.0);
+    Some(Mp4TimingStats {
+        video_frames: durs_ms.len(),
+        video_dur_s,
+        audio_dur_s,
+        av_sync_ms,
+        avg_fps,
+        p50_ms,
+        p95_ms,
+        max_ms,
+    })
+}
+
+fn run_single_highfps_case(
+    dir: &std::path::Path,
+    label: &str,
+    res: settings::ResolutionPreset,
+    fps: u32,
+    preset: settings::NvencPreset,
+    bitrate_mbps: u32,
+    gpu_mon: &performance::GpuMonitor,
+    sampler: &mut performance::ProcessSampler,
+) {
+    let mut cfg = settings::AppSettings::default();
+    cfg.recording.save_path = dir.to_string_lossy().to_string();
+    cfg.recording.resolution = res;
+    cfg.recording.fps = settings::FpsPreset::Custom;
+    cfg.recording.custom_fps = fps;
+    cfg.recording.preset = preset;
+    cfg.recording.bitrate_mbps = bitrate_mbps;
+    cfg.recording.codec = settings::VideoCodec::Hevc;
+    cfg.recording.format = settings::ContainerFormat::Mp4;
+
+    let controls = audio::SharedAudioControls::from_settings(&cfg.audio);
+    let _ = sampler.sample();
+    match recording::RecordingSession::start(&cfg, controls) {
+        Ok(sess) => {
+            std::thread::sleep(Duration::from_secs(3));
+            let pm = sampler.sample();
+            let gm = gpu_mon.snapshot();
+            match sess.stop() {
+                Ok(res_ok) => {
+                    let mb_min = (res_ok.bytes_written as f64 / (1024.0 * 1024.0)) * 20.0;
+                    if let Some(st) = analyze_mp4_timings(&res_ok.path) {
+                        println!(
+                            "{label:<24} | enc_fps={:>6.2} | p50={:>5.2}ms p95={:>5.2}ms max={:>5.2}ms | cap={} drop={} dup={} | lat={:.2}/{:.2}ms | av={:.1}ms | {:.1}MB/m | CPU={:.1}% RAM={:.0}MB GPU={:?}% ENC={:?}%",
+                            st.avg_fps,
+                            st.p50_ms,
+                            st.p95_ms,
+                            st.max_ms,
+                            res_ok.captured_frames,
+                            res_ok.dropped_frames,
+                            res_ok.duplicated_frames,
+                            res_ok.avg_latency_ms,
+                            res_ok.max_latency_ms,
+                            st.av_sync_ms,
+                            mb_min,
+                            pm.cpu_percent,
+                            pm.working_set_mb,
+                            gm.gpu_total_pct,
+                            gm.encode_pct,
+                        );
+                    } else {
+                        println!(
+                            "{label:<24} | [WARN] MP4 timing parse failed | bytes={}",
+                            res_ok.bytes_written
+                        );
+                    }
+                    let _ = std::fs::remove_file(&res_ok.path);
+                }
+                Err(e) => println!("{label:<24} | [FAIL] stop: {e}"),
+            }
+        }
+        Err(e) => println!("{label:<24} | [FAIL] start: {e}"),
+    }
+}
+
+fn run_benchmark_highfps() {
+    println!("=== FRAMEVAULT HIGH-FPS OPTIMUS BENCHMARK (3s per case, HEVC MP4) ===");
+    let nv_luid = encoder::detect_capabilities().ok().map(|c| c.adapter_luid);
+    let gpu_mon = performance::GpuMonitor::start(nv_luid);
+    let mut sampler = performance::ProcessSampler::new();
+    std::thread::sleep(Duration::from_millis(1200));
+
+    let dir = std::env::temp_dir().join("framevault_bench_highfps");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::create_dir_all(&dir);
+
+    println!("\n-- Preset Comparison (P1..P4) --");
+    for (res, res_name) in [
+        (settings::ResolutionPreset::P1080, "1080p"),
+        (settings::ResolutionPreset::P1440, "1440p"),
+        (settings::ResolutionPreset::Native, "2560x1600"),
+    ] {
+        for (preset, p_name) in [
+            (settings::NvencPreset::P1, "P1"),
+            (settings::NvencPreset::P2, "P2"),
+            (settings::NvencPreset::P3, "P3"),
+            (settings::NvencPreset::P4, "P4"),
+        ] {
+            let lbl = format!("{res_name}@240 {p_name}");
+            run_single_highfps_case(&dir, &lbl, res, 240, preset, 40, &gpu_mon, &mut sampler);
+        }
+    }
+
+    println!("\n-- FPS Scaling (60/120/144/165/240 FPS, Preset P1) --");
+    for (res, res_name) in [
+        (settings::ResolutionPreset::P1080, "1080p"),
+        (settings::ResolutionPreset::Native, "2560x1600"),
+    ] {
+        for fps in [60u32, 120, 144, 165, 240] {
+            let lbl = format!("{res_name}@{fps} P1");
+            run_single_highfps_case(
+                &dir,
+                &lbl,
+                res,
+                fps,
+                settings::NvencPreset::P1,
+                40,
+                &gpu_mon,
+                &mut sampler,
+            );
+        }
+    }
+
+    println!("\n-- Bitrate Matrix at Native 2560x1600 (40 / 60 / 80 Mbps, P1) --");
+    for fps in [120u32, 240] {
+        for mbps in [40u32, 60, 80] {
+            let lbl = format!("2560x1600@{fps} {mbps}M");
+            run_single_highfps_case(
+                &dir,
+                &lbl,
+                settings::ResolutionPreset::Native,
+                fps,
+                settings::NvencPreset::P1,
+                mbps,
+                &gpu_mon,
+                &mut sampler,
+            );
+        }
+    }
+
+    println!("\n-- Instant Replay Pipelined 2560x1600@240 P1 (40 Mbps, 5s buffer) --");
+    let mut cfg = settings::AppSettings::default();
+    cfg.replay.enabled = true;
+    cfg.replay.duration_sec = 5;
+    cfg.replay.resolution = settings::ResolutionPreset::Native;
+    cfg.replay.fps = settings::FpsPreset::Custom;
+    cfg.replay.custom_fps = 240;
+    cfg.replay.preset = settings::NvencPreset::P1;
+    cfg.replay.bitrate_mbps = 40;
+    cfg.replay.codec = settings::VideoCodec::Hevc;
+    let controls = audio::SharedAudioControls::from_settings(&cfg.audio);
+    match replay::ReplayEngine::start(&cfg, controls) {
+        Ok(engine) => {
+            std::thread::sleep(Duration::from_secs(6));
+            let pm = sampler.sample();
+            let gm = gpu_mon.snapshot();
+            match engine.save_replay(&dir, settings::ContainerFormat::Mp4) {
+                Ok(info) => {
+                    if let Some(st) = analyze_mp4_timings(&info.path) {
+                        let mb_min = (std::fs::metadata(&info.path).map(|m| m.len()).unwrap_or(0)
+                            as f64
+                            / (1024.0 * 1024.0))
+                            * (60.0 / st.video_dur_s.max(0.1));
+                        println!(
+                            "REPLAY 2560x1600@240 P1  | enc_fps={:>6.2} | p50={:>5.2}ms p95={:>5.2}ms max={:>5.2}ms | frames={} | av={:.1}ms | {:.1}MB/m | lat={:.2}/{:.2}ms | CPU={:.1}% RAM={:.0}MB GPU={:?}% ENC={:?}%",
+                            st.avg_fps,
+                            st.p50_ms,
+                            st.p95_ms,
+                            st.max_ms,
+                            st.video_frames,
+                            st.av_sync_ms,
+                            mb_min,
+                            engine.counters.avg_latency_ms(),
+                            engine.counters.max_latency_ms(),
+                            pm.cpu_percent,
+                            pm.working_set_mb,
+                            gm.gpu_total_pct,
+                            gm.encode_pct,
+                        );
+                    }
+                    if let Ok(v) = storage::verify::verify_media_file(&info.path) {
+                        println!(
+                            "[OK] MF verify (Replay 2560x1600@240): {}x{}, video={}, audio={}",
+                            v.width, v.height, v.samples_read, v.audio_samples_read
+                        );
+                    }
+                }
+                Err(e) => println!("[FAIL] Replay save: {e}"),
+            }
+            engine.stop();
+        }
+        Err(e) => println!("[FAIL] Replay start: {e}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+    println!("=== HIGH-FPS BENCHMARK COMPLETE ===");
 }
 
 fn sample_nvidia_for_5s() -> (Option<f64>, Option<f64>) {

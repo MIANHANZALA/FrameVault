@@ -1,18 +1,37 @@
 use crate::audio::{AudioSession, SharedAudioControls};
-use crate::capture::{find_display, DisplayCapture, OptimusFrameBridge};
+use crate::capture::{
+    display::luid_eq, find_display, probe_cross_adapter_shared, DisplayCapture, OptimusFrameBridge,
+    OptimusReadbackStage, OptimusUploadStage,
+};
 use crate::encoder::{create_nvidia_d3d11_device, EncoderConfig, NvencEncoder};
 use crate::error::{FrameVaultError, Result};
-use crate::performance::{HighResTimerGuard, PerfCounters, QpcClock};
+use crate::performance::{FramePacer, HighResTimerGuard, PaceWait, PerfCounters, QpcClock};
 use crate::settings::AppSettings;
 use crate::storage::{
     create_muxer, ensure_disk_space, generate_capture_filename, AudioPacket, MuxConfig, VideoPacket,
 };
+use crossbeam_channel::bounded;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
+
+const OPTIMUS_POOL_SIZE: usize = 3;
+const OPTIMUS_QUEUE_CAP: usize = 2;
+
+enum PipelinedFrame {
+    Pixels {
+        data: Vec<u8>,
+        pts_100ns: u64,
+        captured_us: u64,
+    },
+    Static {
+        pts_100ns: u64,
+        captured_us: u64,
+    },
+}
 
 #[derive(Debug, Clone)]
 pub struct RecordingResult {
@@ -21,6 +40,9 @@ pub struct RecordingResult {
     pub bytes_written: u64,
     pub captured_frames: u64,
     pub dropped_frames: u64,
+    pub duplicated_frames: u64,
+    pub avg_latency_ms: f64,
+    pub max_latency_ms: f64,
 }
 
 /// Active manual full-display recording session.
@@ -116,14 +138,15 @@ fn run_recording_loop(
 ) -> Result<RecordingResult> {
     let disp = find_display(&settings.selected_display)?;
     let (nv_device, nv_context, nv_name, nv_luid, _vram) = create_nvidia_d3d11_device()?;
+    let same_adapter = luid_eq(disp.adapter_luid, nv_luid);
     info!(
         monitor = %disp.device_name,
         nv_gpu = %nv_name,
-        optimus = !disp.is_nvidia_owned,
+        optimus = !same_adapter,
         "Starting manual recording"
     );
 
-    let mut capture = DisplayCapture::open(disp.clone())?;
+    let capture = DisplayCapture::open(disp.clone())?;
     let in_w = capture.width();
     let in_h = capture.height();
 
@@ -137,18 +160,6 @@ fn run_recording_loop(
         .recording
         .fps
         .resolve(settings.recording.custom_fps);
-    let frame_interval_us = 1_000_000u64 / u64::from(target_fps.max(1));
-
-    let mut bridge = OptimusFrameBridge::new(
-        capture.display.adapter_luid,
-        nv_luid,
-        capture.device().clone(),
-        capture.context().clone(),
-        nv_device.clone(),
-        nv_context.clone(),
-        in_w,
-        in_h,
-    )?;
 
     let mut encoder = NvencEncoder::new(
         &nv_device,
@@ -167,7 +178,7 @@ fn run_recording_loop(
     )?;
 
     let clock = QpcClock::new();
-    let (audio_tx, audio_rx) = crossbeam_channel::bounded::<AudioPacket>(512);
+    let (audio_tx, audio_rx) = bounded::<AudioPacket>(512);
     let audio_session = AudioSession::start(
         &settings.audio,
         audio_controls,
@@ -195,130 +206,354 @@ fn run_recording_loop(
 
     let _timer_guard = HighResTimerGuard::acquire();
     let start = Instant::now();
-    let mut next_frame_us = 0u64;
-    let mut last_tex_opt = None;
-    let mut frame_dirty = false;
-    let mut have_encoded_once = false;
     let mut total_bytes = 0u64;
     let mut need_idr = true;
 
-    while !stop_flag.load(Ordering::Relaxed) {
-        // Drain queued audio packets non-blockingly.
-        while let Ok(pkt) = audio_rx.try_recv() {
-            if !pause_flag.load(Ordering::Relaxed) {
-                total_bytes += pkt.data.len() as u64;
-                let _ = muxer.write_audio(&pkt);
-            }
-        }
+    if same_adapter {
+        // Direct GPU zero-copy path (single thread, lowest possible overhead).
+        let mut capture = capture;
+        let mut bridge = OptimusFrameBridge::new(
+            capture.display.adapter_luid,
+            nv_luid,
+            capture.device().clone(),
+            capture.context().clone(),
+            nv_device.clone(),
+            nv_context.clone(),
+            in_w,
+            in_h,
+        )?;
+        let mut pacer = FramePacer::new(target_fps, clock.elapsed_100ns());
+        let mut last_tex_opt = None;
+        let mut frame_dirty = false;
+        let mut have_encoded_once = false;
 
-        if pause_flag.load(Ordering::Relaxed) {
-            thread::sleep(Duration::from_millis(16));
-            next_frame_us = clock.elapsed_us();
-            need_idr = true;
-            continue;
-        }
-
-        let now_us = clock.elapsed_us();
-        if now_us < next_frame_us {
-            let rem_us = next_frame_us - now_us;
-            let wait_ms = (rem_us / 1000).clamp(1, 8) as u32;
-            match capture.acquire_frame(wait_ms) {
-                Ok(Some(tex)) => {
-                    last_tex_opt = Some(tex);
-                    frame_dirty = true;
+        while !stop_flag.load(Ordering::Relaxed) {
+            while let Ok(pkt) = audio_rx.try_recv() {
+                if !pause_flag.load(Ordering::Relaxed) {
+                    total_bytes += pkt.data.len() as u64;
+                    let _ = muxer.write_audio(&pkt);
                 }
-                Ok(None) => {}
-                Err(e) if e.is_recoverable_capture_error() => {
-                    warn!("Recoverable capture error: {e}; attempting recovery");
-                    let _ = capture.recover();
-                    last_tex_opt = None;
-                    frame_dirty = false;
-                    thread::sleep(Duration::from_millis(120));
+            }
+            if pause_flag.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(16));
+                pacer.reset(clock.elapsed_100ns());
+                need_idr = true;
+                continue;
+            }
+
+            match pacer.pace(&clock) {
+                PaceWait::DxgiWaitMs(ms) => {
+                    match capture.acquire_frame(ms) {
+                        Ok(Some(tex)) => {
+                            last_tex_opt = Some(tex);
+                            frame_dirty = true;
+                        }
+                        Ok(None) => {}
+                        Err(e) if e.is_recoverable_capture_error() => {
+                            let _ = capture.recover();
+                            last_tex_opt = None;
+                            frame_dirty = false;
+                            pacer.reset(clock.elapsed_100ns());
+                            thread::sleep(Duration::from_millis(80));
+                        }
+                        Err(e) => {
+                            warn!("Capture error: {e}");
+                            break;
+                        }
+                    }
                     continue;
                 }
-                Err(e) => {
-                    warn!("Capture error: {e}");
-                    break;
+                PaceWait::WaitedPrecision => {
+                    if let Ok(Some(tex)) = capture.acquire_frame(0) {
+                        last_tex_opt = Some(tex);
+                        frame_dirty = true;
+                    }
+                    continue;
                 }
+                PaceWait::Ready => {}
             }
-            continue;
-        }
 
-        // Advance frame pacing target.
-        next_frame_us = if now_us - next_frame_us > frame_interval_us * 2 {
-            let missed = ((now_us - next_frame_us) / frame_interval_us).saturating_sub(1);
-            counters.dropped_frames.fetch_add(missed, Ordering::Relaxed);
-            now_us + frame_interval_us
-        } else {
-            next_frame_us + frame_interval_us
-        };
+            let missed = pacer.advance(clock.elapsed_100ns());
+            if missed > 0 {
+                counters.dropped_frames.fetch_add(missed, Ordering::Relaxed);
+            }
 
-        // Acquire latest frame if available.
-        match capture.acquire_frame(0) {
-            Ok(Some(tex)) => {
+            if let Ok(Some(tex)) = capture.acquire_frame(0) {
                 last_tex_opt = Some(tex);
                 frame_dirty = true;
             }
-            Ok(None) => {}
-            Err(e) if e.is_recoverable_capture_error() => {
-                warn!("Recoverable capture error: {e}; recovering");
-                let _ = capture.recover();
-                last_tex_opt = None;
-                frame_dirty = false;
-                continue;
-            }
-            Err(_) => {}
-        }
 
-        let nv_tex_opt = if frame_dirty || !have_encoded_once {
-            if let Some(ref tex) = last_tex_opt {
-                match bridge.transfer(tex) {
-                    Ok(nv_tex) => {
-                        frame_dirty = false;
-                        Some(nv_tex)
+            let cap_us = clock.elapsed_us();
+            let nv_tex_opt = if frame_dirty || !have_encoded_once {
+                if let Some(ref tex) = last_tex_opt {
+                    match bridge.transfer(tex) {
+                        Ok(nv_tex) => {
+                            frame_dirty = false;
+                            Some(nv_tex)
+                        }
+                        Err(e) => {
+                            warn!("Frame bridge transfer error: {e}");
+                            counters.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
                     }
-                    Err(e) => {
-                        warn!("Frame bridge transfer error: {e}");
-                        counters.dropped_frames.fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    }
+                } else {
+                    continue;
                 }
             } else {
-                continue;
-            }
-        } else {
-            // Static desktop frame: reuse previously converted NV12 surface on the NVIDIA GPU.
-            None
-        };
+                counters.duplicated_frames.fetch_add(1, Ordering::Relaxed);
+                None
+            };
 
-        counters.captured_frames.fetch_add(1, Ordering::Relaxed);
-        let pts_100ns = clock.elapsed_100ns();
-        match encoder.encode_frame_opt(nv_tex_opt, pts_100ns, need_idr) {
-            Ok(Some(pkt)) => {
-                have_encoded_once = true;
-                need_idr = false;
-                counters.encoded_frames.fetch_add(1, Ordering::Relaxed);
-                total_bytes += pkt.data.len() as u64;
-                counters.bytes_written.store(total_bytes, Ordering::Relaxed);
-                if let Err(e) = muxer.write_video(&VideoPacket {
-                    data: pkt.data,
-                    pts_100ns: pkt.pts_100ns,
-                    dts_100ns: pkt.pts_100ns,
-                    is_keyframe: pkt.is_keyframe,
-                }) {
-                    warn!("Mux write failed: {e}");
+            counters.captured_frames.fetch_add(1, Ordering::Relaxed);
+            let pts_100ns = clock.elapsed_100ns();
+            match encoder.encode_frame_opt(nv_tex_opt, pts_100ns, need_idr) {
+                Ok(Some(pkt)) => {
+                    have_encoded_once = true;
+                    need_idr = false;
+                    counters.record_latency_us(clock.elapsed_us().saturating_sub(cap_us));
+                    counters.encoded_frames.fetch_add(1, Ordering::Relaxed);
+                    total_bytes += pkt.data.len() as u64;
+                    counters.bytes_written.store(total_bytes, Ordering::Relaxed);
+                    if let Err(e) = muxer.write_video(&VideoPacket {
+                        data: pkt.data,
+                        pts_100ns: pkt.pts_100ns,
+                        dts_100ns: pkt.pts_100ns,
+                        is_keyframe: pkt.is_keyframe,
+                    }) {
+                        warn!("Mux write failed: {e}");
+                        break;
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    warn!("NVENC encode error: {e}");
                     break;
                 }
             }
-            Ok(None) => {}
-            Err(e) => {
-                warn!("NVENC encode error: {e}");
-                break;
+        }
+    } else {
+        // Pipelined Optimus path: Capture+Readback runs in parallel with Upload+NVENC+Mux.
+        let shared_probe = probe_cross_adapter_shared(capture.device(), in_w, in_h);
+        info!(
+            cross_adapter_shared_supported = shared_probe,
+            mode = "PipelinedStaging",
+            target_fps,
+            "Starting pipelined Optimus recording"
+        );
+
+        let mut uploader = OptimusUploadStage::new(nv_device, nv_context, in_w, in_h)?;
+        let (frame_tx, frame_rx) = bounded::<PipelinedFrame>(OPTIMUS_QUEUE_CAP);
+        let (pool_tx, pool_rx) = bounded::<Vec<u8>>(OPTIMUS_POOL_SIZE);
+        let frame_bytes = (in_w as usize) * (in_h as usize) * 4;
+        for _ in 0..OPTIMUS_POOL_SIZE {
+            let _ = pool_tx.send(vec![0u8; frame_bytes]);
+        }
+
+        let sf_cap = Arc::clone(&stop_flag);
+        let pf_cap = Arc::clone(&pause_flag);
+        let ctr_cap = Arc::clone(&counters);
+        let ptx_cap = pool_tx.clone();
+
+        let cap_join = thread::Builder::new()
+            .name("fv-rec-cap".into())
+            .spawn(move || {
+                let mut capture = capture;
+                let mut readback = match OptimusReadbackStage::new(
+                    capture.device().clone(),
+                    capture.context().clone(),
+                    in_w,
+                    in_h,
+                ) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        warn!("Optimus readback stage init failed: {e}");
+                        return;
+                    }
+                };
+                let mut pacer = FramePacer::new(target_fps, clock.elapsed_100ns());
+                let mut last_tex_opt = None;
+                let mut frame_dirty = false;
+                let mut sent_once = false;
+
+                while !sf_cap.load(Ordering::Relaxed) {
+                    if pf_cap.load(Ordering::Relaxed) {
+                        thread::sleep(Duration::from_millis(16));
+                        pacer.reset(clock.elapsed_100ns());
+                        continue;
+                    }
+                    match pacer.pace(&clock) {
+                        PaceWait::DxgiWaitMs(ms) => {
+                            match capture.acquire_frame(ms) {
+                                Ok(Some(tex)) => {
+                                    last_tex_opt = Some(tex);
+                                    frame_dirty = true;
+                                }
+                                Ok(None) => {}
+                                Err(e) if e.is_recoverable_capture_error() => {
+                                    let _ = capture.recover();
+                                    last_tex_opt = None;
+                                    frame_dirty = false;
+                                    pacer.reset(clock.elapsed_100ns());
+                                    thread::sleep(Duration::from_millis(80));
+                                }
+                                Err(e) => {
+                                    warn!("Capture error: {e}");
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
+                        PaceWait::WaitedPrecision => {
+                            if let Ok(Some(tex)) = capture.acquire_frame(0) {
+                                last_tex_opt = Some(tex);
+                                frame_dirty = true;
+                            }
+                            continue;
+                        }
+                        PaceWait::Ready => {}
+                    }
+
+                    let missed = pacer.advance(clock.elapsed_100ns());
+                    if missed > 0 {
+                        ctr_cap.dropped_frames.fetch_add(missed, Ordering::Relaxed);
+                    }
+
+                    if let Ok(Some(tex)) = capture.acquire_frame(0) {
+                        last_tex_opt = Some(tex);
+                        frame_dirty = true;
+                    }
+
+                    let pts_100ns = clock.elapsed_100ns();
+                    let captured_us = clock.elapsed_us();
+                    if frame_dirty || !sent_once {
+                        let Some(ref tex) = last_tex_opt else {
+                            continue;
+                        };
+                        let Ok(mut buf) = pool_rx.try_recv() else {
+                            // Encoder pool full — drop cleanly without unbounded memory growth.
+                            ctr_cap.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        };
+                        match readback.readback_into(tex, &mut buf) {
+                            Ok(true) => {
+                                frame_dirty = false;
+                                sent_once = true;
+                                ctr_cap.captured_frames.fetch_add(1, Ordering::Relaxed);
+                                if let Err(err) = frame_tx.try_send(PipelinedFrame::Pixels {
+                                    data: buf,
+                                    pts_100ns,
+                                    captured_us,
+                                }) {
+                                    if let PipelinedFrame::Pixels { data, .. } = err.into_inner() {
+                                        let _ = ptx_cap.try_send(data);
+                                    }
+                                    ctr_cap.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            Ok(false) => {
+                                let _ = ptx_cap.try_send(buf);
+                            }
+                            Err(e) => {
+                                warn!("Readback error: {e}");
+                                let _ = ptx_cap.try_send(buf);
+                                ctr_cap.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    } else {
+                        ctr_cap.captured_frames.fetch_add(1, Ordering::Relaxed);
+                        ctr_cap.duplicated_frames.fetch_add(1, Ordering::Relaxed);
+                        let _ = frame_tx.try_send(PipelinedFrame::Static {
+                            pts_100ns,
+                            captured_us,
+                        });
+                    }
+                }
+            })?;
+
+        let mut have_encoded_once = false;
+        while !stop_flag.load(Ordering::Relaxed) {
+            while let Ok(pkt) = audio_rx.try_recv() {
+                if !pause_flag.load(Ordering::Relaxed) {
+                    total_bytes += pkt.data.len() as u64;
+                    let _ = muxer.write_audio(&pkt);
+                }
+            }
+            if pause_flag.load(Ordering::Relaxed) {
+                need_idr = true;
+                thread::sleep(Duration::from_millis(8));
+                continue;
+            }
+
+            let frame = match frame_rx.recv_timeout(Duration::from_millis(10)) {
+                Ok(f) => f,
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+            };
+
+            let (pts_100ns, captured_us, encode_res) = match frame {
+                PipelinedFrame::Pixels {
+                    data,
+                    pts_100ns,
+                    captured_us,
+                } => {
+                    let tex_res = uploader.upload(&data);
+                    let _ = pool_tx.try_send(data);
+                    match tex_res {
+                        Ok(tex) => {
+                            let res = encoder.encode_frame_opt(Some(tex), pts_100ns, need_idr);
+                            (pts_100ns, captured_us, res)
+                        }
+                        Err(e) => {
+                            warn!("Optimus upload error: {e}");
+                            counters.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                    }
+                }
+                PipelinedFrame::Static {
+                    pts_100ns,
+                    captured_us,
+                } => {
+                    if !have_encoded_once {
+                        continue;
+                    }
+                    let res = encoder.encode_frame_opt(None, pts_100ns, need_idr);
+                    (pts_100ns, captured_us, res)
+                }
+            };
+            let _ = pts_100ns;
+
+            match encode_res {
+                Ok(Some(pkt)) => {
+                    have_encoded_once = true;
+                    need_idr = false;
+                    counters.record_latency_us(clock.elapsed_us().saturating_sub(captured_us));
+                    counters.encoded_frames.fetch_add(1, Ordering::Relaxed);
+                    total_bytes += pkt.data.len() as u64;
+                    counters.bytes_written.store(total_bytes, Ordering::Relaxed);
+                    if let Err(e) = muxer.write_video(&VideoPacket {
+                        data: pkt.data,
+                        pts_100ns: pkt.pts_100ns,
+                        dts_100ns: pkt.pts_100ns,
+                        is_keyframe: pkt.is_keyframe,
+                    }) {
+                        warn!("Mux write failed: {e}");
+                        break;
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    warn!("NVENC encode error: {e}");
+                    break;
+                }
             }
         }
+
+        drop(frame_rx);
+        let _ = cap_join.join();
     }
 
-    // Drain any remaining audio packets.
     while let Ok(pkt) = audio_rx.try_recv() {
         let _ = muxer.write_audio(&pkt);
     }
@@ -331,5 +566,8 @@ fn run_recording_loop(
         bytes_written: final_bytes,
         captured_frames: counters.captured_frames.load(Ordering::Relaxed),
         dropped_frames: counters.dropped_frames.load(Ordering::Relaxed),
+        duplicated_frames: counters.duplicated_frames.load(Ordering::Relaxed),
+        avg_latency_ms: counters.avg_latency_ms(),
+        max_latency_ms: counters.max_latency_ms(),
     })
 }

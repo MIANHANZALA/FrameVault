@@ -95,24 +95,34 @@ impl NvencEncoder {
                 });
             }
 
-            // Retrieve default preset configuration for selected codec + preset + HQ tuning.
+            // Use LOW_LATENCY tuning at >= 120 FPS to minimize encode turnaround without
+            // overriding the user's selected preset or bitrate.
+            let mut tuning = if config.fps >= 120 {
+                NV_ENC_TUNING_INFO_LOW_LATENCY
+            } else {
+                NV_ENC_TUNING_INFO_HIGH_QUALITY
+            };
+
             let mut preset_cfg = NV_ENC_PRESET_CONFIG::default();
             preset_cfg.version = profile.preset_config_ver;
             preset_cfg.presetCfg.version = profile.config_ver;
 
-            let status = if let Some(get_preset_ex) = fn_list.nvEncGetEncodePresetConfigEx {
-                get_preset_ex(
-                    encoder,
-                    codec_guid,
-                    preset_guid,
-                    NV_ENC_TUNING_INFO_HIGH_QUALITY,
-                    &mut preset_cfg,
-                )
+            let mut status = if let Some(get_preset_ex) = fn_list.nvEncGetEncodePresetConfigEx {
+                get_preset_ex(encoder, codec_guid, preset_guid, tuning, &mut preset_cfg)
             } else if let Some(get_preset) = fn_list.nvEncGetEncodePresetConfig {
+                tuning = NV_ENC_TUNING_INFO_HIGH_QUALITY;
                 get_preset(encoder, codec_guid, preset_guid, &mut preset_cfg)
             } else {
                 NV_ENC_ERR_UNSUPPORTED_PARAM
             };
+
+            if status != NV_ENC_SUCCESS && tuning == NV_ENC_TUNING_INFO_LOW_LATENCY {
+                tuning = NV_ENC_TUNING_INFO_HIGH_QUALITY;
+                if let Some(get_preset_ex) = fn_list.nvEncGetEncodePresetConfigEx {
+                    status =
+                        get_preset_ex(encoder, codec_guid, preset_guid, tuning, &mut preset_cfg);
+                }
+            }
 
             if status != NV_ENC_SUCCESS {
                 let _ = fn_list.nvEncDestroyEncoder.map(|f| f(encoder));
@@ -150,7 +160,7 @@ impl NvencEncoder {
                 encodeConfig: &mut encode_cfg,
                 maxEncodeWidth: out_w,
                 maxEncodeHeight: out_h,
-                tuningInfo: NV_ENC_TUNING_INFO_HIGH_QUALITY,
+                tuningInfo: tuning,
                 bufferFormat: 0, // Must be 0 for DX11 (DX12 only)
                 ..Default::default()
             };

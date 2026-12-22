@@ -98,3 +98,11 @@
   - `cargo fmt --check`, `cargo test` (**`30 passed; 0 failed`**), `cargo clippy --all-targets`, `cargo build --release --bin framevault`, `cargo build --release --bin framevault-setup --features embed-exe` — all exit `0`.
   - Visually inspected all 5 captured PNGs — zero clipping, zero overlap, live RTX 4070 telemetry, and stacked top-right notifications verified.
   - Live RTX 4070 `--self-test` passed with zero regressions across screenshot, H.264/HEVC/AV1 recording, Replay A/B/C/D hard boundaries, Media Foundation video+audio verification, and bottom-right popup geometry (`inside_work_area=true` at `144 DPI`).
+
+---
+
+## High-FPS (120–240 FPS) Optimus Pipeline Verification (2026-12-23)
+
+- **Automated Checks**: `cargo fmt --check`, `cargo test` (**`32 passed; 0 failed`**, including `frame_pacer_has_zero_cumulative_drift_at_240fps` and `frame_pacer_reanchors_and_reports_missed_frames_on_stall`), `cargo clippy --all-targets`, `cargo build --release --bin framevault`, `cargo build --release --bin framevault-setup --features embed-exe` — all exit `0`.
+- **Live RTX 4070 `--self-test`**: `0` dropped frames on H.264 MP4 (`108` captured), HEVC MKV (`112` captured), and AV1 MP4 (`111` captured); Replay A/B/C/D hard boundaries passed; Media Foundation verified `video=5, audio=5` on H.264 MP4, Replay A, and Replay C; notification geometry `inside_work_area=true` (`144 DPI`).
+- **Live RTX 4070 `--benchmark-highfps`**: See [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md) for the complete P1–P4 preset, 60–240 FPS scaling, 40/60/80 Mbps bitrate matrix, and before/after Instant Replay comparison (`162.95 FPS` → **`213.48 FPS`**, `p50 = 4.17 ms`).
