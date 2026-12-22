@@ -106,3 +106,20 @@
 - **Automated Checks**: `cargo fmt --check`, `cargo test` (**`32 passed; 0 failed`**, including `frame_pacer_has_zero_cumulative_drift_at_240fps` and `frame_pacer_reanchors_and_reports_missed_frames_on_stall`), `cargo clippy --all-targets`, `cargo build --release --bin framevault`, `cargo build --release --bin framevault-setup --features embed-exe` — all exit `0`.
 - **Live RTX 4070 `--self-test`**: `0` dropped frames on H.264 MP4 (`108` captured), HEVC MKV (`112` captured), and AV1 MP4 (`111` captured); Replay A/B/C/D hard boundaries passed; Media Foundation verified `video=5, audio=5` on H.264 MP4, Replay A, and Replay C; notification geometry `inside_work_area=true` (`144 DPI`).
 - **Live RTX 4070 `--benchmark-highfps`**: See [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md) for the complete P1–P4 preset, 60–240 FPS scaling, 40/60/80 Mbps bitrate matrix, and before/after Instant Replay comparison (`162.95 FPS` → **`213.48 FPS`**, `p50 = 4.17 ms`).
+
+---
+
+## Color Pipeline, Frame Pacing & Desktop Audio Fixes (2026-12-23)
+
+- **DXGI Ownership & Optimus Readback Fix (`3b268a5`)**: Immediate `ReleaseFrame()` with owned texture copy in `src/capture/dxgi.rs` and removed staging A/B ping-pong oscillation in `src/capture/optimus.rs`.
+- **BT.709 Color Accuracy (`42404ba`)**: Disabled `VideoProcessorSetStreamAutoProcessingMode`, set explicit full-range RGB BT.709 input (`0x24`) and studio-range YCbCr BT.709 output (`0x14`) in `src/encoder/d3d_convert.rs`, and wrote MP4 `colr` (`nclx` BT.709 limited) and MKV `Colour` (`0x55B0`) metadata.
+- **Desktop/Headphone Audio Default Track & WASAPI Hardening (`180a25d`)**:
+  - Fixed MP4 audio `trak` ordering in `src/storage/mp4.rs` (reversed in `moov` so Windows Media Foundation's LIFO demuxer selects primary `System Audio` (`track_id = 2`, `tkhd flags = 0x03`, `ES_ID = 2`) as `Stream 0 (defaultSelected=True)` while preserving secondary `Microphone` (`track_id = 3`, `tkhd flags = 0x02`, `ES_ID = 3`) for multi-track editors/players).
+  - Hardened `src/audio/wasapi.rs` with `accum_start_pts` reset on reinit, bounded loopback silence pacing/resync (`resync_loopback_pacer`), full 16-byte `WAVEFORMATEXTENSIBLE` GUID parsing (`SampleFormat`), 8/16/24/32-bit PCM decoding, 5.1/7.1 downmix, and linear resampling to 48 kHz.
+  - Implemented real `AudioTrackMode::SingleMixed` stereo PCM mixing with COM init/cleanup in `src/audio/mod.rs`.
+  - **Automated checks**: `cargo fmt --check`, `cargo test` (**`39 passed; 0 failed`**), `cargo clippy --all-targets`, `cargo build --release --bin framevault`, `cargo build --release --bin framevault-setup --features embed-exe` — all exit `0`.
+  - **Live 440 Hz hardware loopback verification** (`Headphones (HyperX Cloud III)`, `48000 Hz`, `2ch`, `32-bit Float32`, decoded via `IMFSourceReader`):
+    - `Rec` (H.264 MP4): `Stream 0 (defaultSelected=True)` `peak=0.36246, rms=0.22738` | `Stream 1` `frames=82, peak=0.00360`
+    - `Rec` (AV1 MP4): `Stream 0 (defaultSelected=True)` `peak=0.34518, rms=0.22870` | `Stream 1` `frames=84, peak=0.00229`
+    - `Replay A` (MP4): `Stream 0 (defaultSelected=True)` `peak=0.44046, rms=0.22938` | `Stream 1` `frames=271, peak=0.00473`
+    - `Replay C` (MP4, post-boundary): `Stream 0 (defaultSelected=True)` `peak=0.45251, rms=0.22903` | `Stream 1` `frames=467, peak=0.00296`
