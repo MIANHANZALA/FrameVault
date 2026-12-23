@@ -14,6 +14,10 @@ use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITH
 pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
 pub const AUDIO_CHANNELS: u16 = 2;
 
+fn mixed_frame_pts_100ns(start_pts: u64, frame_idx: u64) -> u64 {
+    start_pts + (frame_idx * 10_240_000_000) / u64::from(AUDIO_SAMPLE_RATE)
+}
+
 /// Adds two interleaved signed 16-bit stereo buffers with independent gains and saturation.
 fn mix_pcm_i16(a: &[u8], b: &[u8], gain_a: f32, gain_b: f32) -> Vec<u8> {
     let mut out = Vec::with_capacity(a.len().max(b.len()));
@@ -49,6 +53,21 @@ mod mixer_tests {
         let out = mix_pcm_i16(&a, &b, 1.0, 1.0);
         assert_eq!(i16::from_le_bytes([out[0], out[1]]), i16::MAX);
         assert_eq!(i16::from_le_bytes([out[2], out[3]]), i16::MIN);
+    }
+
+    #[test]
+    fn clock_locked_frame_pts_has_exact_1024_sample_spacing() {
+        let start_pts = 123_456;
+        let last_pts = mixed_frame_pts_100ns(start_pts, 1000);
+        let expected_duration = (1000 * 1024 * 10_000_000u64) / u64::from(AUDIO_SAMPLE_RATE);
+        assert!(last_pts - start_pts >= expected_duration - 1);
+        assert!(last_pts - start_pts <= expected_duration + 1);
+
+        for frame_idx in 0..1000 {
+            let delta = mixed_frame_pts_100ns(start_pts, frame_idx + 1)
+                - mixed_frame_pts_100ns(start_pts, frame_idx);
+            assert!((213_333..=213_334).contains(&delta));
+        }
     }
 }
 
@@ -245,6 +264,8 @@ impl AudioSession {
                 let sf = Arc::clone(&stop_flag);
                 threads.push(thread::Builder::new().name("fv-audio-mixer".into()).spawn(
                     move || {
+                        const MIX_CHUNK_BYTES: usize = 4096;
+                        const MIX_BUF_CAP: usize = MIX_CHUNK_BYTES * 4;
                         let com_initialized =
                             unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
                         if !com_initialized {
@@ -256,42 +277,52 @@ impl AudioSession {
                             unsafe { CoUninitialize() };
                             return;
                         };
+                        let mut sys_buf: Vec<u8> = Vec::with_capacity(MIX_BUF_CAP * 2);
+                        let mut mic_buf: Vec<u8> = Vec::with_capacity(MIX_BUF_CAP * 2);
+                        let mut start_pts = clock.elapsed_100ns();
+                        let mut emitted_frames: u64 = 0;
                         while !sf.load(Ordering::Relaxed) {
-                            let (data, pts_100ns) =
-                                match sys_rx.recv_timeout(std::time::Duration::from_millis(20)) {
-                                    Ok(sys) => {
-                                        if mic_rx.len() > 2 {
-                                            while mic_rx.len() > 1 {
-                                                if mic_rx.try_recv().is_err() {
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                        let mic = mic_rx.try_recv().ok();
-                                        let data = if let Some(mic) = mic {
-                                            mix_pcm_i16(&sys.data, &mic.data, 1.0, 1.0)
-                                        } else {
-                                            sys.data
-                                        };
-                                        (data, sys.pts_100ns)
-                                    }
-                                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                                        if let Ok(mic) = mic_rx.try_recv() {
-                                            (mic.data, mic.pts_100ns)
-                                        } else {
-                                            continue;
-                                        }
-                                    }
-                                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
-                                        if let Ok(mic) = mic_rx.try_recv() {
-                                            (mic.data, mic.pts_100ns)
-                                        } else {
-                                            thread::sleep(std::time::Duration::from_millis(10));
-                                            continue;
-                                        }
-                                    }
-                                };
-                            if let Ok(aus) = encoder.encode_pcm_i16(&data, pts_100ns) {
+                            while let Ok(chunk) = sys_rx.try_recv() {
+                                sys_buf.extend_from_slice(&chunk.data);
+                            }
+                            while let Ok(chunk) = mic_rx.try_recv() {
+                                mic_buf.extend_from_slice(&chunk.data);
+                            }
+                            for buf in [&mut sys_buf, &mut mic_buf] {
+                                if buf.len() > MIX_BUF_CAP {
+                                    let excess = buf.len() - MIX_BUF_CAP;
+                                    let drop_bytes = ((excess + 3) / 4 * 4).min(buf.len());
+                                    buf.drain(..drop_bytes);
+                                }
+                            }
+
+                            let mut next_pts = mixed_frame_pts_100ns(start_pts, emitted_frames);
+                            let now = clock.elapsed_100ns();
+                            if now < next_pts {
+                                let wait_us = ((next_pts - now) / 10).min(5_000);
+                                thread::sleep(std::time::Duration::from_micros(wait_us.max(500)));
+                                continue;
+                            }
+                            if now.saturating_sub(next_pts) > 2_000_000 {
+                                start_pts = now;
+                                emitted_frames = 0;
+                                next_pts = now;
+                            }
+
+                            let sys = if sys_buf.len() >= MIX_CHUNK_BYTES {
+                                sys_buf.drain(..MIX_CHUNK_BYTES).collect::<Vec<_>>()
+                            } else {
+                                sys_buf.clear();
+                                vec![0u8; MIX_CHUNK_BYTES]
+                            };
+                            let mic = if mic_buf.len() >= MIX_CHUNK_BYTES {
+                                mic_buf.drain(..MIX_CHUNK_BYTES).collect::<Vec<_>>()
+                            } else {
+                                mic_buf.clear();
+                                vec![0u8; MIX_CHUNK_BYTES]
+                            };
+                            let mixed = mix_pcm_i16(&sys, &mic, 1.0, 1.0);
+                            if let Ok(aus) = encoder.encode_pcm_i16(&mixed, next_pts) {
                                 for (data, pts_100ns) in aus {
                                     let _ = packet_tx.try_send(AudioPacket {
                                         track_index: 0,
@@ -300,6 +331,7 @@ impl AudioSession {
                                     });
                                 }
                             }
+                            emitted_frames += 1;
                         }
                         // Keep channels drained while capture observes stop, then capture threads exit and drop senders.
                         drop(sys_rx);
