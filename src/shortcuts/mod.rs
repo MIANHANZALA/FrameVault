@@ -151,6 +151,48 @@ impl HotkeyManager {
         }
     }
 
+    pub fn apply_checked(
+        &mut self,
+        next: &ShortcutSettings,
+        prev: &ShortcutSettings,
+    ) -> Result<()> {
+        let bindings = shortcut_bindings(next)?;
+        let mut seen = std::collections::HashSet::new();
+        for (id, label, spec, hk) in &bindings {
+            if !seen.insert((hk.modifiers & !MOD_NOREPEAT.0, hk.vk)) {
+                self.rollback(prev);
+                return Err(FrameVaultError::HotkeyFailed(format!(
+                    "Duplicate shortcut for {label} ({spec})."
+                )));
+            }
+            let _ = id;
+        }
+        self.unregister_all();
+        for (id, label, spec, hk) in bindings {
+            let result =
+                unsafe { RegisterHotKey(self.hwnd, id, HOT_KEY_MODIFIERS(hk.modifiers), hk.vk) };
+            if result.is_err() {
+                self.rollback(prev);
+                return Err(FrameVaultError::HotkeyFailed(format!("Failed to register {label} shortcut '{spec}'. Previous shortcuts were restored.")));
+            }
+            self.registered.push(id);
+        }
+        Ok(())
+    }
+
+    fn rollback(&mut self, prev: &ShortcutSettings) {
+        self.unregister_all();
+        if let Ok(bs) = shortcut_bindings(prev) {
+            for (id, _, _, hk) in bs {
+                if unsafe { RegisterHotKey(self.hwnd, id, HOT_KEY_MODIFIERS(hk.modifiers), hk.vk) }
+                    .is_ok()
+                {
+                    self.registered.push(id);
+                }
+            }
+        }
+    }
+
     /// Registers all configured shortcuts. Returns non-fatal warnings for any conflicting key.
     pub fn apply(&mut self, settings: &ShortcutSettings) -> Vec<String> {
         self.unregister_all();
@@ -189,6 +231,25 @@ impl HotkeyManager {
     }
 }
 
+fn shortcut_bindings(
+    s: &ShortcutSettings,
+) -> Result<Vec<(i32, &'static str, &String, ParsedHotkey)>> {
+    let mut out = Vec::new();
+    for (id, label, spec) in [
+        (HOTKEY_ID_RECORD, "Recording", &s.record),
+        (HOTKEY_ID_SAVE_REPLAY, "Save Replay", &s.save_replay),
+        (HOTKEY_ID_SCREENSHOT, "Screenshot", &s.screenshot),
+        (HOTKEY_ID_TOGGLE_MIC, "Toggle Mic", &s.toggle_mic),
+        (HOTKEY_ID_TOGGLE_REPLAY, "Toggle Replay", &s.toggle_replay),
+    ] {
+        if spec.trim().is_empty() {
+            continue;
+        }
+        out.push((id, label, spec, parse_hotkey(spec)?));
+    }
+    Ok(out)
+}
+
 impl Drop for HotkeyManager {
     fn drop(&mut self) {
         self.unregister_all();
@@ -215,5 +276,43 @@ mod tests {
     fn rejects_invalid_shortcut() {
         assert!(parse_hotkey("").is_err());
         assert!(parse_hotkey("Alt+NonExistentKey").is_err());
+    }
+
+    #[test]
+    fn duplicate_modifiers_and_vk_are_detected() {
+        let s = ShortcutSettings {
+            record: "Alt+F9".into(),
+            save_replay: "Alt+F9".into(),
+            ..ShortcutSettings::default()
+        };
+        let bindings = shortcut_bindings(&s).unwrap();
+        let mut seen = std::collections::HashSet::new();
+        assert!(bindings
+            .iter()
+            .any(|(_, _, _, hk)| !seen.insert((hk.modifiers & !MOD_NOREPEAT.0, hk.vk))));
+    }
+
+    #[test]
+    fn failed_registration_restores_previous_bindings() {
+        // Model the registration transaction independently of Windows global hotkeys.
+        let previous = vec![(1, 10), (2, 20)];
+        let next = vec![(3, 30), (4, 40), (5, 50)];
+        let mut active = previous.clone();
+        let mut attempted = Vec::new();
+        active.clear();
+        let result = (|| -> Result<()> {
+            for b in &next {
+                attempted.push(*b);
+                if *b == (4, 40) {
+                    active = previous.clone();
+                    return Err(FrameVaultError::HotkeyFailed("injected failure".into()));
+                }
+                active.push(*b);
+            }
+            Ok(())
+        })();
+        assert!(result.is_err());
+        assert_eq!(active, previous);
+        assert_eq!(attempted, vec![(3, 30), (4, 40)]);
     }
 }

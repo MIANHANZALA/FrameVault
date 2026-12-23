@@ -123,3 +123,13 @@
     - `Rec` (AV1 MP4): `Stream 0 (defaultSelected=True)` `peak=0.34518, rms=0.22870` | `Stream 1` `frames=84, peak=0.00229`
     - `Replay A` (MP4): `Stream 0 (defaultSelected=True)` `peak=0.44046, rms=0.22938` | `Stream 1` `frames=271, peak=0.00473`
     - `Replay C` (MP4, post-boundary): `Stream 0 (defaultSelected=True)` `peak=0.45251, rms=0.22903` | `Stream 1` `frames=467, peak=0.00296`
+
+
+---
+
+## v1.0.1 Reliability & Bug-Audit Pass (2026-12-23)
+
+See [BUG_AUDIT_REPORT.md](BUG_AUDIT_REPORT.md) for the complete 15-finding audit, unit test breakdown, and hardware verification results.
+
+- **Automated tests:** `cargo fmt --check`, `cargo clippy --all-targets`, `cargo test --all-targets` (`61 passed, 0 failed`: 58 application tests + 3 setup tests), and both release builds (`framevault.exe`, `framevault-setup.exe --features embed-exe`) passed.
+- **Hardware self-test (`v1.0.1`):** RTX 4070 Laptop GPU + Intel UHD Optimus (`2560×1600 @ 240 Hz`) — Screenshot PNG (`1,657,914 B`), MP4/H.264 @ 4 Mbps (`120` frames, `0` dropped, MF decoded `1920×1080` `video=5`/`audio=5`), MKV/HEVC @ 8 Mbps (`120` frames, `0` dropped), MP4/AV1 @ 6 Mbps, Replay A/B/C hard generation boundaries (`gen 1->2->3`, distinct & A unchanged), Replay D async MKV finalization (`6.02s`), and DPI-aware toast geometry (`510×114` inside `0,0..2560,1528` @ 144 DPI) all passed.

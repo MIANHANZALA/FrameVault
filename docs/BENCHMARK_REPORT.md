@@ -115,3 +115,21 @@ Upgrades: drift-free `FramePacer` (`QpcClock` + `CREATE_WAITABLE_TIMER_HIGH_RESO
 
 ### Remaining Hardware Limitation (Honest Finding)
 On **NVIDIA Optimus hybrid laptops**, `\\.\DISPLAY1` is owned by `Intel(R) UHD Graphics`. Every unique `2560×1600` BGRA frame (`16.4 MB`) must cross system RAM to reach the RTX 4070 NVENC engine. At full motion (`dup ≈ 0`), `2560×1600` achieves **locked 120 / 144 / 165 FPS** and **~179–195 FPS** when targeting 240 FPS (rising to **213–234 FPS** on mixed/static content). Sustained locked **240 FPS** at native `2560×1600` under heavy motion requires a **MUX Switch / Discrete GPU Only** mode so the RTX 4070 owns the display directly (`DirectGPU` zero-copy path).
+
+
+---
+
+## v1.0.1 Before / After Comparison (2026-12-23)
+
+Measured on the same RTX 4070 Laptop GPU + Intel UHD Optimus system (`1080p60 HEVC`, `30 Mbps`):
+
+| Mode | Metric | `v1.0.0` (`d4d4521`) | `v1.0.1` | Delta |
+|---|---|---|---|---|
+| **Idle** | Working Set RAM | `46.25 MB` | `46.30 MB` | `+0.05 MB` |
+| **Idle** | Process CPU | `0.33%` | `0.41%` | `+0.08%` |
+| **Recording (5s)** | Working Set RAM | `233.75 MB` | `234.02 MB` | `+0.27 MB` |
+| **Recording (5s)** | Process CPU | `0.66%` | `0.85%` | `+0.19%` |
+| **Recording (5s)** | Captured / Dropped | `306 / 0` (`58.6 FPS`) | `315 / 0` (`58.4 FPS`) | `+9 frames`, `0` dropped |
+| **Instant Replay (5s)** | Working Set RAM | `280.34 MB` | `281.25 MB` | `+0.91 MB` |
+| **Instant Replay (5s)** | Process CPU | `0.65%` | `1.01%` | `+0.36%` |
+| **Instant Replay (5s)** | Captured / Dropped | `302 / 0` | `313 / 0` | `+11 frames`, `0` dropped |

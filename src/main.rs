@@ -112,14 +112,12 @@ fn acquire_single_instance() -> Option<InstanceGuard> {
 #[cfg(windows)]
 fn restore_existing_window() {
     use windows::core::w;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
-    };
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
     unsafe {
         if let Ok(hwnd) = FindWindowW(w!("FrameVaultMainWindow"), None) {
             if !hwnd.0.is_null() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-                let _ = SetForegroundWindow(hwnd);
+                let _ = PostMessageW(hwnd, ui::WM_FRAMEVAULT_RESTORE, WPARAM(0), LPARAM(0));
             }
         }
     }

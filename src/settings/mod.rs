@@ -2,6 +2,22 @@ use crate::error::{FrameVaultError, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use windows::core::HSTRING;
+use windows::Win32::Storage::FileSystem::{
+    MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+};
+
+fn read_valid(path: &Path) -> Result<AppSettings> {
+    let parsed: AppSettings = serde_json::from_slice(&fs::read(path)?)?;
+    parsed.validate()?;
+    Ok(parsed.sanitized())
+}
+fn replace_file(tmp: &Path, target: &Path) -> Result<()> {
+    let a = HSTRING::from(tmp.to_string_lossy().as_ref());
+    let b = HSTRING::from(target.to_string_lossy().as_ref());
+    unsafe { MoveFileExW(&a, &b, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)? };
+    Ok(())
+}
 
 pub const REPLAY_DURATION_PRESETS_SEC: &[u32] = &[30, 60, 120, 180, 300, 600, 900, 1800];
 pub const MIN_REPLAY_BITRATE_MBPS: u32 = 4;
@@ -467,9 +483,13 @@ impl AppSettings {
     }
 
     pub fn load_from(path: &Path) -> Result<Self> {
-        let text = fs::read_to_string(path)?;
-        let parsed: AppSettings = serde_json::from_str(&text)?;
-        Ok(parsed.sanitized())
+        match read_valid(path) {
+            Ok(s) => Ok(s),
+            Err(primary) => {
+                let backup = path.with_extension("bak");
+                read_valid(&backup).map_err(|_| primary)
+            }
+        }
     }
 
     pub fn save(&self) -> Result<()> {
@@ -482,13 +502,23 @@ impl AppSettings {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp = path.with_extension("json.tmp");
         let data = serde_json::to_string_pretty(self)?;
-        fs::write(&tmp, data)?;
-        if path.exists() {
-            let _ = fs::remove_file(path);
+        let tmp = path.with_extension("json.tmp");
+        let result = (|| -> Result<()> {
+            use std::io::Write;
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(data.as_bytes())?;
+            f.sync_all()?;
+            if path.exists() && read_valid(path).is_ok() {
+                fs::copy(path, path.with_extension("bak"))?;
+            }
+            replace_file(&tmp, path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
         }
-        fs::rename(&tmp, path)?;
+        result?;
         Ok(())
     }
 
@@ -631,6 +661,25 @@ pub fn format_duration_hms(sec: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TEST_ID: AtomicU64 = AtomicU64::new(0);
+    struct TestDir(PathBuf);
+    impl TestDir {
+        fn new() -> Self {
+            let p = std::env::temp_dir().join(format!(
+                "fv_settings_{}_{}",
+                std::process::id(),
+                TEST_ID.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn default_settings_are_valid() {
@@ -752,5 +801,49 @@ mod tests {
             "1600×900"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_save_preserves_previous_valid_backup() {
+        let t = TestDir::new();
+        let p = t.0.join("settings.json");
+        let mut a = AppSettings::default();
+        a.replay.duration_sec = 60;
+        a.save_to(&p).unwrap();
+        let mut b = a.clone();
+        b.replay.duration_sec = 120;
+        b.save_to(&p).unwrap();
+        assert_eq!(AppSettings::load_from(&p).unwrap().replay.duration_sec, 120);
+        assert_eq!(
+            AppSettings::load_from(&p.with_extension("bak"))
+                .unwrap()
+                .replay
+                .duration_sec,
+            60
+        );
+    }
+    #[test]
+    fn truncated_primary_recovers_from_backup() {
+        let t = TestDir::new();
+        let p = t.0.join("settings.json");
+        let mut a = AppSettings::default();
+        a.replay.duration_sec = 90;
+        a.save_to(&p).unwrap();
+        let mut b = a.clone();
+        b.replay.duration_sec = 180;
+        b.save_to(&p).unwrap();
+        fs::write(&p, b"{ truncated").unwrap();
+        assert_eq!(AppSettings::load_from(&p).unwrap().replay.duration_sec, 90);
+    }
+    #[test]
+    fn save_failure_on_directory_target_keeps_target_intact() {
+        let t = TestDir::new();
+        let p = t.0.join("settings.json");
+        fs::create_dir(&p).unwrap();
+        let marker = p.join("keep.txt");
+        fs::write(&marker, b"keep").unwrap();
+        assert!(AppSettings::default().save_to(&p).is_err());
+        assert!(p.is_dir());
+        assert_eq!(fs::read(marker).unwrap(), b"keep");
     }
 }

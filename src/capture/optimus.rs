@@ -68,6 +68,11 @@ impl OptimusReadbackStage {
 
     /// Copies `src_tex` into the staging texture and reads the exact latest frame into `out`.
     pub fn readback_into(&mut self, src_tex: &ID3D11Texture2D, out: &mut Vec<u8>) -> Result<bool> {
+        if !texture_matches(src_tex, self.width, self.height) {
+            return Err(FrameVaultError::OptimusTransfer(
+                "Captured texture dimensions changed".into(),
+            ));
+        }
         let row_bytes = (self.width as usize) * 4;
         let needed = row_bytes * (self.height as usize);
         if out.len() != needed {
@@ -154,7 +159,7 @@ impl OptimusUploadStage {
     pub fn upload(&mut self, bgra: &[u8]) -> Result<&ID3D11Texture2D> {
         let row_bytes = (self.width as usize) * 4;
         let expected = row_bytes * (self.height as usize);
-        if bgra.len() < expected {
+        if bgra.len() != expected {
             return Err(FrameVaultError::OptimusTransfer(
                 "BGRA buffer shorter than expected frame size".into(),
             ));
@@ -194,6 +199,14 @@ impl OptimusUploadStage {
         }
         Ok(&self.dst_default)
     }
+}
+
+fn texture_matches(tex: &ID3D11Texture2D, width: u32, height: u32) -> bool {
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    unsafe {
+        tex.GetDesc(&mut desc);
+    }
+    desc.Width == width && desc.Height == height
 }
 
 /// Probes whether cross-adapter D3D11 shared keyed-mutex textures are supported (diagnostic only).

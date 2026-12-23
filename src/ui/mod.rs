@@ -2,7 +2,7 @@ pub mod notify;
 pub mod theme;
 pub mod toast;
 
-use crate::app::EngineController;
+use crate::app::{EngineController, EngineRunState};
 use crate::settings::{
     format_duration_hms, format_duration_short, validate_bitrate, validate_custom_fps,
     validate_custom_resolution, AudioTrackMode, ContainerFormat, FpsPreset, ResolutionPreset,
@@ -51,11 +51,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
     KillTimer, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, SetCursor,
     SetTimer, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, HCURSOR, HICON,
-    IDC_ARROW, IDC_HAND, IDI_APPLICATION, MSG, SW_HIDE, SW_RESTORE, SW_SHOW, WM_CHAR, WM_CLOSE,
-    WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN,
-    WM_TIMER, WS_OVERLAPPEDWINDOW,
+    IDC_ARROW, IDC_HAND, IDI_APPLICATION, MSG, SW_HIDE, SW_RESTORE, SW_SHOW, WM_APP, WM_CHAR,
+    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE,
+    WM_SYSKEYDOWN, WM_TIMER, WS_OVERLAPPEDWINDOW,
 };
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn UpdateWindow(hwnd: HWND) -> windows::Win32::Foundation::BOOL;
+}
+
+pub const WM_FRAMEVAULT_RESTORE: u32 = WM_APP + 101;
+pub const WM_FRAMEVAULT_EXIT: u32 = WM_APP + 102;
 
 const TIMER_UI_REFRESH: usize = 1;
 const TIMER_TOAST_ANIM: usize = 2;
@@ -155,9 +163,57 @@ struct HitBox {
     overlay: bool,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct EffectiveReplayConfig {
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_mbps: u32,
+    codec: VideoCodec,
+    preset: crate::settings::NvencPreset,
+    format: ContainerFormat,
+    duration_sec: u32,
+    audio_track_mode: AudioTrackMode,
+    include_system_audio: bool,
+    include_microphone: bool,
+    audio_bitrate_kbps: u32,
+    system_device_id: String,
+    microphone_device_id: String,
+}
+
+impl EffectiveReplayConfig {
+    fn from_engine(engine: &EngineController) -> Self {
+        let r = &engine.settings.replay;
+        let (nw, nh) = engine
+            .selected_display_info()
+            .map(|d| (d.width, d.height))
+            .unwrap_or((1920, 1080));
+        let (width, height) = r
+            .resolution
+            .resolve(nw, nh, r.custom_width, r.custom_height);
+        Self {
+            width,
+            height,
+            fps: r.fps.resolve(r.custom_fps),
+            bitrate_mbps: r.bitrate_mbps,
+            codec: r.codec,
+            preset: r.preset,
+            format: engine.settings.recording.format,
+            duration_sec: r.duration_sec,
+            audio_track_mode: r.audio_track_mode,
+            include_system_audio: r.include_system_audio,
+            include_microphone: r.include_microphone,
+            audio_bitrate_kbps: r.audio_bitrate_kbps,
+            system_device_id: engine.settings.audio.system_device_id.clone(),
+            microphone_device_id: engine.settings.audio.mic_device_id.clone(),
+        }
+    }
+}
+
 struct AppUiState {
     hwnd: HWND,
     engine: EngineController,
+    last_applied_replay_config: EffectiveReplayConfig,
     hotkeys: HotkeyManager,
     tray: Option<TrayIcon>,
     d2d_factory: ID2D1Factory,
@@ -199,10 +255,33 @@ struct AppUiState {
 }
 
 impl AppUiState {
+    fn restore_window(&mut self, hwnd: HWND) {
+        self.is_hidden = false;
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(hwnd, &mut rc);
+        }
+        let w = (rc.right - rc.left).max(1) as u32;
+        let h = (rc.bottom - rc.top).max(1) as u32;
+        if self.ensure_rt().is_some() {
+            self.resize(w, h);
+        }
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(hwnd, None, true);
+            let _ = UpdateWindow(hwnd);
+        }
+    }
+
     fn new(hwnd: HWND, icon: Option<HICON>) -> windows::core::Result<Self> {
         let engine = EngineController::new();
         let mut hotkeys = HotkeyManager::new(hwnd);
-        let _warnings = hotkeys.apply(&engine.settings.general.shortcuts);
+        let initial_shortcuts = engine.settings.general.shortcuts.clone();
+        let _ = hotkeys.apply_checked(
+            &initial_shortcuts,
+            &crate::settings::ShortcutSettings::default(),
+        );
         let tray = TrayIcon::new(hwnd, icon, "FrameVault — Ready").ok();
 
         let d2d_factory: ID2D1Factory =
@@ -255,9 +334,11 @@ impl AppUiState {
         let cursor_arrow = unsafe { LoadCursorW(None, IDC_ARROW).ok() };
         let cursor_hand = unsafe { LoadCursorW(None, IDC_HAND).ok() };
 
+        let last_applied_replay_config = EffectiveReplayConfig::from_engine(&engine);
         Ok(Self {
             hwnd,
             engine,
+            last_applied_replay_config,
             hotkeys,
             tray,
             d2d_factory,
@@ -380,6 +461,43 @@ impl AppUiState {
         }
     }
 
+    fn apply_replay_settings_if_changed(
+        &mut self,
+        prev_settings: crate::settings::AppSettings,
+        title: &str,
+        description: String,
+    ) {
+        let config = EffectiveReplayConfig::from_engine(&self.engine);
+        if config == self.last_applied_replay_config {
+            return;
+        }
+        let was_running = self.engine.replay_state() == EngineRunState::Active;
+        if was_running {
+            self.engine.restart_replay_if_enabled();
+            if self.engine.replay_state() != EngineRunState::Active {
+                let err = match self.engine.replay_state() {
+                    EngineRunState::Error(e) => e,
+                    _ => "Replay did not become active.".into(),
+                };
+                self.engine.settings = prev_settings;
+                self.engine.restart_replay_if_enabled();
+                self.push_toast(ToastLevel::Error, "Replay settings failed", err.clone());
+                show_notification(NotifyKind::Error, "Replay Settings Failed", err);
+                return;
+            }
+        }
+        if let Err(e) = self.engine.save_settings() {
+            self.engine.settings = prev_settings;
+            if was_running {
+                self.engine.restart_replay_if_enabled();
+            }
+            self.push_toast(ToastLevel::Error, "Failed to save setting", e.to_string());
+            return;
+        }
+        self.last_applied_replay_config = EffectiveReplayConfig::from_engine(&self.engine);
+        self.push_toast(ToastLevel::Success, title, description);
+    }
+
     /// Saves settings only when `changed` is true and shows a toast ONLY after `save_settings()`
     /// succeeds (or an error toast if saving fails). Never emits false success notifications.
     fn apply_and_notify(
@@ -407,16 +525,22 @@ impl AppUiState {
 
     fn update_tray_tooltip(&self) {
         if let Some(tray) = &self.tray {
-            let tip = if self.engine.is_recording() {
-                format!(
-                    "FrameVault — Recording {}",
-                    format_duration_hms(self.engine.recording_elapsed_sec())
-                )
-            } else if self.engine.is_replay_running() {
-                "FrameVault — Instant Replay ON".to_string()
-            } else {
-                "FrameVault — Standby".to_string()
+            let state_label = |state: EngineRunState, active: &str| match state {
+                EngineRunState::Starting => "Starting".to_string(),
+                EngineRunState::Active => active.to_string(),
+                EngineRunState::Stopping => "Stopping".to_string(),
+                EngineRunState::Error(err) => format!("Error: {err}"),
+                EngineRunState::Idle => "Idle".to_string(),
             };
+            let rec = state_label(
+                self.engine.recording_state(),
+                &format!(
+                    "Recording {}",
+                    format_duration_hms(self.engine.recording_elapsed_sec())
+                ),
+            );
+            let replay = state_label(self.engine.replay_state(), "Active");
+            let tip = format!("FrameVault — Recording: {rec} | Instant Replay: {replay}");
             tray.update_tooltip(&tip);
         }
     }
@@ -455,7 +579,8 @@ impl AppUiState {
             Action::ToggleRecording => {
                 let was_rec = self.engine.is_recording();
                 self.engine.toggle_recording();
-                if self.engine.is_recording() && !was_rec {
+                let recording_state = self.engine.recording_state();
+                if recording_state == EngineRunState::Active && !was_rec {
                     self.push_toast(
                         ToastLevel::Success,
                         "Recording started",
@@ -475,6 +600,9 @@ impl AppUiState {
                         self.push_toast(ToastLevel::Success, "Recording saved", st.clone());
                         show_notification(NotifyKind::Success, "Recording Saved", st);
                     }
+                } else if let EngineRunState::Error(err) = recording_state {
+                    self.push_toast(ToastLevel::Error, "Recording failed", err.clone());
+                    show_notification(NotifyKind::Error, "Recording Failed", err);
                 } else if let Some(err) = self.engine.last_error.clone() {
                     self.push_toast(ToastLevel::Error, "Recording failed", err.clone());
                     show_notification(NotifyKind::Error, "Recording Failed", err);
@@ -521,21 +649,21 @@ impl AppUiState {
             Action::ToggleReplayEnabled => {
                 let next = !self.engine.settings.replay.enabled;
                 self.engine.set_replay_enabled(next);
-                if next && self.engine.is_replay_running() {
+                let replay_state = self.engine.replay_state();
+                if next && replay_state == EngineRunState::Active {
                     self.push_toast(
                         ToastLevel::Success,
                         "Instant Replay enabled",
                         "Rolling NVENC buffer is active.",
                     );
                 } else if next {
-                    self.push_toast(
-                        ToastLevel::Warning,
-                        "Instant Replay unavailable",
-                        self.engine
-                            .last_error
-                            .clone()
-                            .unwrap_or_else(|| "NVENC hardware encoder unavailable.".into()),
-                    );
+                    self.engine.settings.replay.enabled = false;
+                    let msg = match replay_state {
+                        EngineRunState::Error(e) => e,
+                        _ => "Replay did not become active.".into(),
+                    };
+                    self.push_toast(ToastLevel::Error, "Instant Replay unavailable", msg.clone());
+                    show_notification(NotifyKind::Error, "Instant Replay Unavailable", msg);
                 } else {
                     self.push_toast(
                         ToastLevel::Warning,
@@ -543,23 +671,25 @@ impl AppUiState {
                         "Rolling replay buffer paused.",
                     );
                 }
-                show_notification(
-                    if next {
-                        NotifyKind::Success
-                    } else {
-                        NotifyKind::Info
-                    },
-                    if next {
-                        "Instant Replay Enabled"
-                    } else {
-                        "Instant Replay Disabled"
-                    },
-                    if next {
-                        "Rolling NVENC buffer is active."
-                    } else {
-                        "Rolling replay buffer paused."
-                    },
-                );
+                if !next {
+                    show_notification(
+                        if next {
+                            NotifyKind::Success
+                        } else {
+                            NotifyKind::Info
+                        },
+                        if next {
+                            "Instant Replay Enabled"
+                        } else {
+                            "Instant Replay Disabled"
+                        },
+                        if next {
+                            "Rolling NVENC buffer is active."
+                        } else {
+                            "Rolling replay buffer paused."
+                        },
+                    );
+                }
             }
             Action::CycleDisplay => {
                 if self.engine.displays.len() > 1 {
@@ -732,13 +862,35 @@ impl AppUiState {
             }
             Action::DeleteCapture(idx) => {
                 if let Some(cap) = self.filtered_recent().get(idx).cloned() {
-                    match std::fs::remove_file(&cap.path) {
+                    let prompt = format!("Move '{}' to the Recycle Bin?", cap.name);
+                    let prompt_w = HSTRING::from(prompt);
+                    let title = HSTRING::from("Delete capture");
+                    let answer = unsafe {
+                        windows::Win32::UI::WindowsAndMessaging::MessageBoxW(
+                            self.hwnd,
+                            &prompt_w,
+                            &title,
+                            windows::Win32::UI::WindowsAndMessaging::MB_YESNO
+                                | windows::Win32::UI::WindowsAndMessaging::MB_ICONQUESTION,
+                        )
+                    };
+                    if answer != windows::Win32::UI::WindowsAndMessaging::IDYES {
+                        return;
+                    }
+                    let videos_dir =
+                        Path::new(&self.engine.settings.recording.save_path).to_path_buf();
+                    let screenshots_dir =
+                        Path::new(&self.engine.settings.general.screenshot_path).to_path_buf();
+                    match crate::storage::recent::recycle_capture(
+                        &cap.path,
+                        &[videos_dir, screenshots_dir],
+                    ) {
                         Ok(()) => {
                             self.engine.refresh_recent();
                             self.push_toast(
                                 ToastLevel::Success,
-                                "Capture deleted",
-                                format!("Removed {}.", cap.name),
+                                "Capture recycled",
+                                format!("Moved {} to the Recycle Bin.", cap.name),
                             );
                         }
                         Err(e) => {
@@ -748,16 +900,19 @@ impl AppUiState {
                 }
             }
             Action::SetReplayDuration(sec) => {
+                let prev = self.engine.settings.clone();
                 let changed = self.engine.settings.replay.duration_sec != sec;
                 self.engine.settings.replay.duration_sec = sec;
-                self.apply_and_notify(
-                    changed,
-                    "Replay duration updated",
-                    format!("Rolling buffer set to {}.", format_duration_short(sec)),
-                    true,
-                );
+                if changed {
+                    self.apply_replay_settings_if_changed(
+                        prev,
+                        "Replay duration updated",
+                        format!("Rolling buffer set to {}.", format_duration_short(sec)),
+                    );
+                }
             }
             Action::SetReplayResolution(r) => {
+                let prev = self.engine.settings.clone();
                 let changed = self.engine.settings.replay.resolution != r;
                 self.engine.settings.replay.resolution = r;
                 if r != ResolutionPreset::Custom
@@ -771,17 +926,23 @@ impl AppUiState {
                 self.edit_error = None;
                 if r == ResolutionPreset::Custom {
                     // Persist preset switch silently; notify only when user clicks Apply.
-                    let _ = self.engine.save_settings();
-                } else {
-                    self.apply_and_notify(
-                        changed,
+                    self.apply_replay_settings_if_changed(
+                        prev,
                         "Resolution updated",
-                        format!("Replay resolution set to {}.", r.label()),
-                        true,
+                        "Custom replay resolution selected.".into(),
                     );
+                } else {
+                    if changed {
+                        self.apply_replay_settings_if_changed(
+                            prev,
+                            "Resolution updated",
+                            format!("Replay resolution set to {}.", r.label()),
+                        );
+                    }
                 }
             }
             Action::SetReplayFps(f) => {
+                let prev = self.engine.settings.clone();
                 let changed = self.engine.settings.replay.fps != f;
                 self.engine.settings.replay.fps = f;
                 if f != FpsPreset::Custom && self.active_edit == Some(EditField::ReplayCustomFps) {
@@ -790,20 +951,26 @@ impl AppUiState {
                 self.edit_error = None;
                 if f == FpsPreset::Custom {
                     // Reveal Custom FPS editor; notify only when user clicks Apply / Enter.
-                    let _ = self.engine.save_settings();
-                } else {
-                    self.apply_and_notify(
-                        changed,
+                    self.apply_replay_settings_if_changed(
+                        prev,
                         "Frame rate updated",
-                        format!(
-                            "Replay frame rate set to {} FPS.",
-                            f.resolve(self.engine.settings.replay.custom_fps)
-                        ),
-                        true,
+                        "Custom replay FPS selected.".into(),
                     );
+                } else {
+                    if changed {
+                        self.apply_replay_settings_if_changed(
+                            prev,
+                            "Frame rate updated",
+                            format!(
+                                "Replay frame rate set to {} FPS.",
+                                f.resolve(self.engine.settings.replay.custom_fps)
+                            ),
+                        );
+                    }
                 }
             }
             Action::AdjustReplayCustomFps(delta) => {
+                let prev = self.engine.settings.clone();
                 let v =
                     (self.engine.settings.replay.custom_fps as i32 + delta).clamp(15, 240) as u32;
                 let changed = self.engine.settings.replay.custom_fps != v;
@@ -812,14 +979,16 @@ impl AppUiState {
                 if self.active_edit == Some(EditField::ReplayCustomFps) {
                     self.edit_buf = v.to_string();
                 }
-                self.apply_and_notify(
-                    changed,
-                    "Frame rate updated",
-                    format!("Custom FPS set to {v}."),
-                    true,
-                );
+                if changed {
+                    self.apply_replay_settings_if_changed(
+                        prev,
+                        "Frame rate updated",
+                        format!("Custom FPS set to {v}."),
+                    );
+                }
             }
             Action::AdjustReplayBitrate(delta) => {
+                let prev = self.engine.settings.clone();
                 let old = self.engine.settings.replay.bitrate_mbps;
                 let v = (old as i32 + delta).clamp(
                     MIN_REPLAY_BITRATE_MBPS as i32,
@@ -830,12 +999,13 @@ impl AppUiState {
                 if self.active_edit == Some(EditField::ReplayBitrate) {
                     self.edit_buf = v.to_string();
                 }
-                self.apply_and_notify(
-                    changed,
-                    "Bitrate updated",
-                    format!("Replay bitrate set to {v} Mbps."),
-                    true,
-                );
+                if changed {
+                    self.apply_replay_settings_if_changed(
+                        prev,
+                        "Bitrate updated",
+                        format!("Replay bitrate set to {v} Mbps."),
+                    );
+                }
             }
             Action::SetReplayCodec(c) => {
                 if !self.codec_supported(c) {
@@ -845,61 +1015,72 @@ impl AppUiState {
                         format!("{} is not supported by this GPU.", c.label()),
                     );
                 } else {
+                    let prev = self.engine.settings.clone();
                     let changed = self.engine.settings.replay.codec != c;
                     self.engine.settings.replay.codec = c;
-                    self.apply_and_notify(
-                        changed,
-                        "Video codec updated",
-                        format!("{} is now selected.", c.label()),
-                        true,
-                    );
+                    if changed {
+                        self.apply_replay_settings_if_changed(
+                            prev,
+                            "Video codec updated",
+                            format!("{} is now selected.", c.label()),
+                        );
+                    }
                 }
             }
             Action::SetReplayAudioTrack(m) => {
+                let prev = self.engine.settings.clone();
                 let changed = self.engine.settings.replay.audio_track_mode != m;
                 self.engine.settings.replay.audio_track_mode = m;
                 let desc = match m {
                     AudioTrackMode::SingleMixed => "Single mixed audio track enabled.",
                     AudioTrackMode::SeparateTracks => "Separate audio tracks enabled.",
                 };
-                self.apply_and_notify(changed, "Audio track mode updated", desc.into(), true);
+                if changed {
+                    self.apply_replay_settings_if_changed(
+                        prev,
+                        "Audio track mode updated",
+                        desc.into(),
+                    );
+                }
             }
             Action::SetReplayAudioBitrate(kbps) => {
+                let prev = self.engine.settings.clone();
                 let changed = self.engine.settings.replay.audio_bitrate_kbps != kbps;
                 self.engine.settings.replay.audio_bitrate_kbps = kbps;
-                self.apply_and_notify(
-                    changed,
-                    "Audio bitrate updated",
-                    format!("AAC-LC bitrate set to {kbps} kbps."),
-                    true,
-                );
+                if changed {
+                    self.apply_replay_settings_if_changed(
+                        prev,
+                        "Audio bitrate updated",
+                        format!("AAC-LC bitrate set to {kbps} kbps."),
+                    );
+                }
             }
             Action::ToggleReplayIncludeSys => {
+                let prev = self.engine.settings.clone();
                 let next = !self.engine.settings.replay.include_system_audio;
                 self.engine.settings.replay.include_system_audio = next;
-                self.apply_and_notify(
-                    true,
+                self.apply_replay_settings_if_changed(
+                    prev,
                     "Replay audio updated",
                     if next {
                         "System audio included in replays.".into()
                     } else {
                         "System audio excluded from replays.".into()
                     },
-                    true,
                 );
             }
             Action::ToggleReplayIncludeMic => {
+                let prev = self.engine.settings.clone();
                 let next = !self.engine.settings.replay.include_microphone;
                 self.engine.settings.replay.include_microphone = next;
-                self.apply_and_notify(
-                    true,
+                self.apply_replay_settings_if_changed(
+                    prev,
                     "Replay audio updated",
                     if next {
                         "Microphone included in replays.".into()
                     } else {
                         "Microphone excluded from replays.".into()
                     },
-                    true,
                 );
             }
             Action::SetRecResolution(r) => {
@@ -976,17 +1157,15 @@ impl AppUiState {
                 if had_edit {
                     self.commit_active_edit();
                 } else if is_replay {
+                    let prev = self.engine.settings.clone();
                     let (w, h) = (
                         self.engine.settings.replay.custom_width,
                         self.engine.settings.replay.custom_height,
                     );
-                    let fps = self.engine.settings.replay.custom_fps;
-                    let _ = fps;
-                    self.apply_and_notify(
-                        true,
+                    self.apply_replay_settings_if_changed(
+                        prev,
                         "Settings applied",
                         format!("Replay profile updated ({w} × {h})."),
-                        true,
                     );
                 }
             }
@@ -1027,14 +1206,16 @@ impl AppUiState {
                 }
             }
             Action::SetRecFormat(f) => {
+                let prev = self.engine.settings.clone();
                 let changed = self.engine.settings.recording.format != f;
                 self.engine.settings.recording.format = f;
-                self.apply_and_notify(
-                    changed,
-                    "Recording format updated",
-                    format!("{} container selected.", f.label()),
-                    false,
-                );
+                if changed {
+                    self.apply_replay_settings_if_changed(
+                        prev,
+                        "Recording format updated",
+                        format!("{} container selected.", f.label()),
+                    );
+                }
             }
             Action::BrowseRecPath => {
                 if let Some(path) = pick_folder_dialog(self.hwnd, "Select Recording Save Location")
@@ -1104,15 +1285,23 @@ impl AppUiState {
                 self.listening_shortcut = Some(idx);
             }
             Action::ResetShortcuts => {
-                self.engine.settings.general.shortcuts = Default::default();
-                let _ = self.hotkeys.apply(&self.engine.settings.general.shortcuts);
+                let previous = self.engine.settings.general.shortcuts.clone();
+                let next = crate::settings::ShortcutSettings::default();
                 self.listening_shortcut = None;
-                self.apply_and_notify(
-                    true,
-                    "Shortcuts reset",
-                    "Global keyboard shortcuts restored to defaults.".into(),
-                    false,
-                );
+                match self.hotkeys.apply_checked(&next, &previous) {
+                    Ok(()) => {
+                        self.engine.settings.general.shortcuts = next;
+                        self.apply_and_notify(
+                            true,
+                            "Shortcuts reset",
+                            "Global keyboard shortcuts restored to defaults.".into(),
+                            false,
+                        );
+                    }
+                    Err(e) => {
+                        self.push_toast(ToastLevel::Error, "Shortcut update failed", e.to_string())
+                    }
+                }
             }
         }
         self.update_tray_tooltip();
@@ -1160,35 +1349,49 @@ impl AppUiState {
         if let Some(key_name) = vk_to_name(vk) {
             parts.push(key_name);
             let spec = parts.join("+");
+            let mut next = self.engine.settings.general.shortcuts.clone();
             let label = match idx {
                 0 => {
-                    self.engine.settings.general.shortcuts.record = spec.clone();
+                    next.record = spec.clone();
                     "Start / Stop Recording"
                 }
                 1 => {
-                    self.engine.settings.general.shortcuts.save_replay = spec.clone();
+                    next.save_replay = spec.clone();
                     "Save Instant Replay"
                 }
                 2 => {
-                    self.engine.settings.general.shortcuts.screenshot = spec.clone();
+                    next.screenshot = spec.clone();
                     "Take Screenshot"
                 }
                 3 => {
-                    self.engine.settings.general.shortcuts.toggle_mic = spec.clone();
+                    next.toggle_mic = spec.clone();
                     "Toggle Microphone"
                 }
                 _ => {
-                    self.engine.settings.general.shortcuts.toggle_replay = spec.clone();
+                    next.toggle_replay = spec.clone();
                     "Toggle Instant Replay"
                 }
             };
-            let _ = self.hotkeys.apply(&self.engine.settings.general.shortcuts);
-            self.apply_and_notify(
-                true,
-                "Shortcut updated",
-                format!("{label} bound to {spec}."),
-                false,
-            );
+            let previous = self.engine.settings.general.shortcuts.clone();
+            match self.hotkeys.apply_checked(&next, &previous) {
+                Ok(()) => {
+                    self.engine.settings.general.shortcuts = next;
+                    self.apply_and_notify(
+                        true,
+                        "Shortcut updated",
+                        format!("{label} bound to {spec}."),
+                        false,
+                    );
+                }
+                Err(e) => {
+                    self.engine.settings.general.shortcuts = previous;
+                    self.push_toast(
+                        ToastLevel::Error,
+                        "Shortcut update failed",
+                        format!("Could not bind {label}: {e}"),
+                    );
+                }
+            }
         }
         self.listening_shortcut = None;
         self.invalidate();
@@ -1461,7 +1664,7 @@ impl AppUiState {
             draw_text(
                 rt,
                 &self.fmt_mono_sm,
-                "v1.0.0 · Local Only",
+                "v1.0.1 · Local Only",
                 rect(16.0, rail_h - 22.0, RAIL_W - 16.0, rail_h - 4.0),
                 TEXT_MUTED,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -3590,7 +3793,23 @@ impl AppUiState {
         let y = h - STATUS_H;
         fill_rect(rt, rect(0.0, y, w, h), BG_CHROME);
         fill_rect(rt, rect(0.0, y, w, y + 1.0), BORDER_SUBTLE);
-        let is_rec = self.engine.is_recording();
+        let rec_state = self.engine.recording_state();
+        let replay_state = self.engine.replay_state();
+        let rec_label = match &rec_state {
+            EngineRunState::Starting => "Starting".into(),
+            EngineRunState::Active => "Recording".into(),
+            EngineRunState::Stopping => "Stopping".into(),
+            EngineRunState::Error(e) => format!("Error: {e}"),
+            EngineRunState::Idle => "Idle".into(),
+        };
+        let replay_label = match &replay_state {
+            EngineRunState::Starting => "Starting".into(),
+            EngineRunState::Active => "Active".into(),
+            EngineRunState::Stopping => "Stopping".into(),
+            EngineRunState::Error(e) => format!("Error: {e}"),
+            EngineRunState::Idle => "Idle".into(),
+        };
+        let is_rec = rec_state == EngineRunState::Active;
         fill_circle(
             rt,
             15.0,
@@ -3605,7 +3824,7 @@ impl AppUiState {
             .unwrap_or_else(|| "No display".into());
         let left_text = format!(
             "{}   ·   {}   ·   {} · {} FPS · {} · {} Mbps",
-            self.engine.last_status,
+            format!("Recording: {rec_label} · Replay: {replay_label}"),
             disp,
             self.engine.settings.recording.resolution.display_label(
                 self.engine.settings.recording.custom_width,
@@ -3682,17 +3901,15 @@ impl AppUiState {
                 let h = self.engine.settings.replay.custom_height;
                 match validate_custom_resolution(val, h, self.engine.settings.replay.codec) {
                     Ok((w, nh)) => {
-                        let changed = self.engine.settings.replay.custom_width != w
-                            || self.engine.settings.replay.custom_height != nh;
+                        let prev = self.engine.settings.clone();
                         self.engine.settings.replay.custom_width = w;
                         self.engine.settings.replay.custom_height = nh;
                         self.edit_error = None;
                         self.active_edit = None;
-                        self.apply_and_notify(
-                            changed,
+                        self.apply_replay_settings_if_changed(
+                            prev,
                             "Resolution updated",
                             format!("Custom resolution set to {w} × {nh}."),
-                            true,
                         );
                     }
                     Err(e) => {
@@ -3705,17 +3922,15 @@ impl AppUiState {
                 let w = self.engine.settings.replay.custom_width;
                 match validate_custom_resolution(w, val, self.engine.settings.replay.codec) {
                     Ok((nw, h)) => {
-                        let changed = self.engine.settings.replay.custom_width != nw
-                            || self.engine.settings.replay.custom_height != h;
+                        let prev = self.engine.settings.clone();
                         self.engine.settings.replay.custom_width = nw;
                         self.engine.settings.replay.custom_height = h;
                         self.edit_error = None;
                         self.active_edit = None;
-                        self.apply_and_notify(
-                            changed,
+                        self.apply_replay_settings_if_changed(
+                            prev,
                             "Resolution updated",
                             format!("Custom resolution set to {nw} × {h}."),
-                            true,
                         );
                     }
                     Err(e) => {
@@ -3726,15 +3941,14 @@ impl AppUiState {
             }
             EditField::ReplayCustomFps => match validate_custom_fps(val) {
                 Ok(fps) => {
-                    let changed = self.engine.settings.replay.custom_fps != fps;
+                    let prev = self.engine.settings.clone();
                     self.engine.settings.replay.custom_fps = fps;
                     self.edit_error = None;
                     self.active_edit = None;
-                    self.apply_and_notify(
-                        changed,
+                    self.apply_replay_settings_if_changed(
+                        prev,
                         "Frame rate updated",
                         format!("Custom FPS set to {fps}."),
-                        true,
                     );
                 }
                 Err(e) => {
@@ -3790,15 +4004,14 @@ impl AppUiState {
             }
             EditField::ReplayBitrate => match validate_bitrate(val, true) {
                 Ok(mbps) => {
-                    let changed = self.engine.settings.replay.bitrate_mbps != mbps;
+                    let prev = self.engine.settings.clone();
                     self.engine.settings.replay.bitrate_mbps = mbps;
                     self.edit_error = None;
                     self.active_edit = None;
-                    self.apply_and_notify(
-                        changed,
+                    self.apply_replay_settings_if_changed(
+                        prev,
                         "Bitrate updated",
                         format!("Replay bitrate set to {mbps} Mbps."),
-                        true,
                     );
                 }
                 Err(e) => {
@@ -4535,6 +4748,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
+        WM_FRAMEVAULT_RESTORE => {
+            state.restore_window(hwnd);
+            LRESULT(0)
+        }
+        WM_FRAMEVAULT_EXIT => {
+            state.force_exit = true;
+            state.engine.shutdown();
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
         WM_TIMER => {
             if wparam.0 == TIMER_UI_REFRESH {
                 state.engine.refresh_metrics();
@@ -4555,10 +4778,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_TRAY_ICON => {
             let ev = lparam.0 as u32;
-            if ev == WM_LBUTTONDBLCLK {
-                state.is_hidden = false;
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-                state.invalidate();
+            if ev == WM_LBUTTONDBLCLK || ev == WM_LBUTTONUP {
+                state.restore_window(hwnd);
             } else if ev == WM_RBUTTONUP {
                 if let Some(tray) = &state.tray {
                     tray.show_context_menu(
@@ -4573,16 +4794,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_COMMAND => {
             match wparam.0 & 0xFFFF {
                 TRAY_MENU_OPEN => {
-                    state.is_hidden = false;
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
-                    state.invalidate();
+                    state.restore_window(hwnd);
                 }
                 TRAY_MENU_RECORD => state.execute(Action::ToggleRecording),
                 TRAY_MENU_SAVE_REPLAY => state.execute(Action::SaveReplay),
                 TRAY_MENU_SCREENSHOT => state.execute(Action::TakeScreenshot),
                 TRAY_MENU_EXIT => {
-                    state.force_exit = true;
-                    let _ = DestroyWindow(hwnd);
+                    let _ = PostMessageW(hwnd, WM_FRAMEVAULT_EXIT, WPARAM(0), LPARAM(0));
                 }
                 _ => {}
             }

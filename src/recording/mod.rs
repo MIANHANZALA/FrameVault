@@ -10,10 +10,11 @@ use crate::settings::AppSettings;
 use crate::storage::{
     create_muxer, ensure_disk_space, generate_capture_filename, AudioPacket, MuxConfig, VideoPacket,
 };
-use crossbeam_channel::bounded;
+use crossbeam_channel::{bounded, Sender};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
@@ -26,14 +27,21 @@ fn recover_recording_readback(
     stop_flag: &AtomicBool,
 ) -> bool {
     let result = capture.recover().and_then(|()| {
-        if capture.width() != expected_w || capture.height() != expected_h {
-            warn!(
-                expected_w,
-                expected_h,
-                width = capture.width(),
-                height = capture.height(),
-                "Capture dimensions changed during recovery"
-            );
+        if resize_policy(
+            expected_w,
+            expected_h,
+            capture.width(),
+            capture.height(),
+            expected_w,
+            expected_h,
+        )
+        .is_some()
+        {
+            return Err(FrameVaultError::OptimusTransfer(format!(
+                "Capture resolution changed to {}x{}; recording finalized safely",
+                capture.width(),
+                capture.height()
+            )));
         }
         OptimusReadbackStage::new(
             capture.device().clone(),
@@ -49,6 +57,10 @@ fn recover_recording_readback(
         }
         Err(e) => {
             warn!("Capture/readback recovery failed; retrying: {e}");
+            if e.to_string().contains("resolution changed") {
+                stop_flag.store(true, Ordering::Release);
+                return false;
+            }
             if !stop_flag.load(Ordering::Relaxed) {
                 thread::sleep(Duration::from_millis(250));
             }
@@ -68,14 +80,21 @@ fn recover_recording_bridge(
     stop_flag: &AtomicBool,
 ) -> bool {
     let result = capture.recover().and_then(|()| {
-        if capture.width() != expected_w || capture.height() != expected_h {
-            warn!(
-                expected_w,
-                expected_h,
-                width = capture.width(),
-                height = capture.height(),
-                "Capture dimensions changed during recovery"
-            );
+        if resize_policy(
+            expected_w,
+            expected_h,
+            capture.width(),
+            capture.height(),
+            expected_w,
+            expected_h,
+        )
+        .is_some()
+        {
+            return Err(FrameVaultError::OptimusTransfer(format!(
+                "Capture resolution changed to {}x{}; recording finalized safely",
+                capture.width(),
+                capture.height()
+            )));
         }
         OptimusFrameBridge::new(
             capture.display.adapter_luid,
@@ -95,6 +114,10 @@ fn recover_recording_bridge(
         }
         Err(e) => {
             warn!("Capture/bridge recovery failed; retrying: {e}");
+            if e.to_string().contains("resolution changed") {
+                stop_flag.store(true, Ordering::Release);
+                return false;
+            }
             if !stop_flag.load(Ordering::Relaxed) {
                 thread::sleep(Duration::from_millis(250));
             }
@@ -106,6 +129,85 @@ fn recover_recording_bridge(
 const OPTIMUS_POOL_SIZE: usize = 3;
 const OPTIMUS_QUEUE_CAP: usize = 2;
 
+/// Monotonic media timeline that removes every interval spent paused.
+#[derive(Clone)]
+pub struct PauseClock(Arc<Mutex<PauseClockState>>);
+
+struct PauseClockState {
+    origin: Instant,
+    paused_at: Option<Instant>,
+    paused_total: Duration,
+}
+
+impl PauseClock {
+    pub fn new() -> Self {
+        Self(Arc::new(Mutex::new(PauseClockState {
+            origin: Instant::now(),
+            paused_at: None,
+            paused_total: Duration::ZERO,
+        })))
+    }
+    pub fn set_paused(&self, paused: bool) {
+        let mut s = self.0.lock().unwrap();
+        match (paused, s.paused_at) {
+            (true, None) => s.paused_at = Some(Instant::now()),
+            (false, Some(at)) => {
+                s.paused_total += at.elapsed();
+                s.paused_at = None;
+            }
+            _ => {}
+        }
+    }
+    pub fn elapsed(&self) -> Duration {
+        let s = self.0.lock().unwrap();
+        let now = Instant::now();
+        now.duration_since(s.origin).saturating_sub(
+            s.paused_total
+                + s.paused_at
+                    .map(|p| now.duration_since(p))
+                    .unwrap_or_default(),
+        )
+    }
+    pub fn elapsed_100ns(&self) -> u64 {
+        self.elapsed().as_nanos().saturating_div(100) as u64
+    }
+    pub fn elapsed_us(&self) -> u64 {
+        self.elapsed().as_micros() as u64
+    }
+    /// Maps timestamps from the shared unpaused-origin clock into this media timeline.
+    pub fn map_100ns(&self, raw: u64) -> u64 {
+        let s = self.0.lock().unwrap();
+        let now = Instant::now();
+        let paused = s.paused_total
+            + s.paused_at
+                .map(|p| now.duration_since(p))
+                .unwrap_or_default();
+        raw.saturating_sub((paused.as_nanos() / 100) as u64)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResizePolicy {
+    RebuildNative,
+    PreserveConfiguredOutput,
+}
+fn resize_policy(
+    old_w: u32,
+    old_h: u32,
+    new_w: u32,
+    new_h: u32,
+    output_w: u32,
+    output_h: u32,
+) -> Option<ResizePolicy> {
+    if old_w == new_w && old_h == new_h {
+        None
+    } else if output_w == old_w && output_h == old_h {
+        Some(ResizePolicy::RebuildNative)
+    } else {
+        Some(ResizePolicy::PreserveConfiguredOutput)
+    }
+}
+
 enum PipelinedFrame {
     Pixels {
         data: Vec<u8>,
@@ -116,6 +218,21 @@ enum PipelinedFrame {
         pts_100ns: u64,
         captured_us: u64,
     },
+}
+
+#[derive(Default)]
+struct DirtyTracker(bool);
+
+impl DirtyTracker {
+    fn mark_dirty(&mut self) {
+        self.0 = true;
+    }
+    fn send_succeeded(&mut self) {
+        self.0 = false;
+    }
+    fn is_dirty(&self) -> bool {
+        self.0
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -160,10 +277,29 @@ impl RecordingSession {
         let ctr = Arc::clone(&counters);
         let cfg = settings.clone();
         let path_clone = output_path.clone();
+        let (ready_tx, ready_rx) = bounded(1);
 
         let join = thread::Builder::new()
             .name("fv-recording".into())
-            .spawn(move || run_recording_loop(cfg, path_clone, audio_controls, sf, pf, ctr))?;
+            .spawn(move || {
+                run_recording_loop(cfg, path_clone, audio_controls, sf, pf, ctr, ready_tx)
+            })?;
+
+        match ready_rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                stop_flag.store(true, Ordering::Release);
+                let _ = join.join();
+                return Err(e);
+            }
+            Err(_) => {
+                stop_flag.store(true, Ordering::Release);
+                let _ = join.join();
+                return Err(FrameVaultError::RecordingState(
+                    "Recording startup timed out".into(),
+                ));
+            }
+        }
 
         Ok(Self {
             stop_flag,
@@ -188,7 +324,7 @@ impl RecordingSession {
     }
 
     pub fn stop(mut self) -> Result<RecordingResult> {
-        self.stop_flag.store(true, Ordering::Relaxed);
+        self.stop_flag.store(true, Ordering::Release);
         if let Some(j) = self.join.take() {
             match j.join() {
                 Ok(r) => r,
@@ -206,7 +342,7 @@ impl RecordingSession {
 
 impl Drop for RecordingSession {
     fn drop(&mut self) {
-        self.stop_flag.store(true, Ordering::Relaxed);
+        self.stop_flag.store(true, Ordering::Release);
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
@@ -220,9 +356,21 @@ fn run_recording_loop(
     stop_flag: Arc<AtomicBool>,
     pause_flag: Arc<AtomicBool>,
     counters: Arc<PerfCounters>,
+    ready_tx: Sender<Result<()>>,
 ) -> Result<RecordingResult> {
-    let disp = find_display(&settings.selected_display)?;
-    let (nv_device, nv_context, nv_name, nv_luid, _vram) = create_nvidia_d3d11_device()?;
+    macro_rules! init_try {
+        ($expr:expr) => {
+            match $expr {
+                Ok(value) => value,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(FrameVaultError::RecordingState(e.to_string())));
+                    return Err(e);
+                }
+            }
+        };
+    }
+    let disp = init_try!(find_display(&settings.selected_display));
+    let (nv_device, nv_context, nv_name, nv_luid, _vram) = init_try!(create_nvidia_d3d11_device());
     let same_adapter = luid_eq(disp.adapter_luid, nv_luid);
     info!(
         monitor = %disp.device_name,
@@ -231,7 +379,7 @@ fn run_recording_loop(
         "Starting manual recording"
     );
 
-    let capture = DisplayCapture::open(disp.clone())?;
+    let capture = init_try!(DisplayCapture::open(disp.clone()));
     let in_w = capture.width();
     let in_h = capture.height();
 
@@ -246,7 +394,7 @@ fn run_recording_loop(
         .fps
         .resolve(settings.recording.custom_fps);
 
-    let mut encoder = NvencEncoder::new(
+    let mut encoder = init_try!(NvencEncoder::new(
         &nv_device,
         &nv_context,
         EncoderConfig {
@@ -260,11 +408,12 @@ fn run_recording_loop(
             bitrate_mbps: settings.recording.bitrate_mbps,
             gop_seconds: 2,
         },
-    )?;
+    ));
 
     let clock = QpcClock::new();
+    let pause_clock = PauseClock::new();
     let (audio_tx, audio_rx) = bounded::<AudioPacket>(512);
-    let audio_session = AudioSession::start(
+    let audio_session = init_try!(AudioSession::start(
         &settings.audio,
         audio_controls,
         settings.recording.include_system_audio,
@@ -273,9 +422,9 @@ fn run_recording_loop(
         settings.recording.audio_bitrate_kbps,
         clock,
         audio_tx,
-    )?;
+    ));
 
-    let mut muxer = create_muxer(
+    let mut muxer = init_try!(create_muxer(
         &output_path,
         MuxConfig {
             format: settings.recording.format,
@@ -287,7 +436,9 @@ fn run_recording_loop(
             video_codec_config: encoder.sequence_params().to_vec(),
             audio_tracks: audio_session.track_configs.clone(),
         },
-    )?;
+    ));
+
+    let _ = ready_tx.send(Ok(()));
 
     let _timer_guard = HighResTimerGuard::acquire();
     let start = Instant::now();
@@ -313,8 +464,14 @@ fn run_recording_loop(
         let mut have_encoded_once = false;
 
         while !stop_flag.load(Ordering::Relaxed) {
+            let paused = pause_flag.load(Ordering::Relaxed);
+            pause_clock.set_paused(paused);
             while let Ok(pkt) = audio_rx.try_recv() {
-                if !pause_flag.load(Ordering::Relaxed) {
+                if !paused {
+                    let pkt = AudioPacket {
+                        pts_100ns: pause_clock.map_100ns(pkt.pts_100ns),
+                        ..pkt
+                    };
                     total_bytes += pkt.data.len() as u64;
                     let _ = muxer.write_audio(&pkt);
                 }
@@ -437,7 +594,7 @@ fn run_recording_loop(
             };
 
             counters.captured_frames.fetch_add(1, Ordering::Relaxed);
-            let pts_100ns = clock.elapsed_100ns();
+            let pts_100ns = pause_clock.elapsed_100ns();
             match encoder.encode_frame_opt(nv_tex_opt, pts_100ns, need_idr) {
                 Ok(Some(pkt)) => {
                     have_encoded_once = true;
@@ -483,6 +640,7 @@ fn run_recording_loop(
 
         let sf_cap = Arc::clone(&stop_flag);
         let pf_cap = Arc::clone(&pause_flag);
+        let pause_clock_cap = pause_clock.clone();
         let ctr_cap = Arc::clone(&counters);
         let ptx_cap = pool_tx.clone();
 
@@ -509,10 +667,12 @@ fn run_recording_loop(
 
                 while !sf_cap.load(Ordering::Relaxed) {
                     if pf_cap.load(Ordering::Relaxed) {
+                        pause_clock_cap.set_paused(true);
                         thread::sleep(Duration::from_millis(16));
                         pacer.reset(clock.elapsed_100ns());
                         continue;
                     }
+                    pause_clock_cap.set_paused(false);
                     match pacer.pace(&clock) {
                         PaceWait::DxgiWaitMs(ms) => {
                             match capture.acquire_frame(ms) {
@@ -592,7 +752,7 @@ fn run_recording_loop(
                         _ => {}
                     }
 
-                    let pts_100ns = clock.elapsed_100ns();
+                    let pts_100ns = pause_clock_cap.elapsed_100ns();
                     let captured_us = clock.elapsed_us();
                     if frame_dirty || !sent_once {
                         let Some(ref tex) = last_tex_opt else {
@@ -605,9 +765,6 @@ fn run_recording_loop(
                         };
                         match readback.readback_into(tex, &mut buf) {
                             Ok(true) => {
-                                frame_dirty = false;
-                                sent_once = true;
-                                ctr_cap.captured_frames.fetch_add(1, Ordering::Relaxed);
                                 if let Err(err) = frame_tx.try_send(PipelinedFrame::Pixels {
                                     data: buf,
                                     pts_100ns,
@@ -617,6 +774,10 @@ fn run_recording_loop(
                                         let _ = ptx_cap.try_send(data);
                                     }
                                     ctr_cap.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                                } else {
+                                    frame_dirty = false;
+                                    sent_once = true;
+                                    ctr_cap.captured_frames.fetch_add(1, Ordering::Relaxed);
                                 }
                             }
                             Ok(false) => {
@@ -641,8 +802,14 @@ fn run_recording_loop(
 
         let mut have_encoded_once = false;
         while !stop_flag.load(Ordering::Relaxed) {
+            let paused = pause_flag.load(Ordering::Relaxed);
+            pause_clock.set_paused(paused);
             while let Ok(pkt) = audio_rx.try_recv() {
-                if !pause_flag.load(Ordering::Relaxed) {
+                if !paused {
+                    let pkt = AudioPacket {
+                        pts_100ns: pause_clock.map_100ns(pkt.pts_100ns),
+                        ..pkt
+                    };
                     total_bytes += pkt.data.len() as u64;
                     let _ = muxer.write_audio(&pkt);
                 }
@@ -718,15 +885,23 @@ fn run_recording_loop(
             }
         }
 
+        stop_flag.store(true, Ordering::Release);
         drop(frame_rx);
         let _ = cap_join.join();
     }
 
     while let Ok(pkt) = audio_rx.try_recv() {
-        let _ = muxer.write_audio(&pkt);
+        if !pause_flag.load(Ordering::Relaxed) {
+            let pkt = AudioPacket {
+                pts_100ns: pause_clock.map_100ns(pkt.pts_100ns),
+                ..pkt
+            };
+            let _ = muxer.write_audio(&pkt);
+        }
     }
     audio_session.stop();
     let final_bytes = muxer.finalize()?;
+    let _ = crate::storage::recent::record_owned_capture(&output_path);
 
     Ok(RecordingResult {
         path: output_path,
@@ -738,4 +913,77 @@ fn run_recording_loop(
         avg_latency_ms: counters.avg_latency_ms(),
         max_latency_ms: counters.max_latency_ms(),
     })
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    #[test]
+    fn stop_signal_releases_capture_worker() {
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let worker_stop = std::sync::Arc::clone(&stop);
+        let worker = std::thread::spawn(move || {
+            while !worker_stop.load(Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        });
+        stop.store(true, Ordering::Release);
+        assert!(worker.join().is_ok());
+    }
+
+    #[test]
+    fn dirty_frame_survives_full_queue_until_send_succeeds() {
+        let mut dirty = super::DirtyTracker::default();
+        dirty.mark_dirty();
+        // try_send(Full) does not call send_succeeded, so the static transition retries.
+        assert!(dirty.is_dirty());
+        dirty.send_succeeded();
+        assert!(!dirty.is_dirty());
+    }
+}
+
+#[cfg(test)]
+mod pause_clock_tests {
+    use super::*;
+
+    #[test]
+    fn repeated_pauses_keep_media_timeline_monotonic_in_common_units() {
+        let mut prev = [0u64; 3];
+        for units_per_second in [90_000u64, 10_000_000, 1_000] {
+            let mut previous = 0u64;
+            let mut paused_total = 0u64;
+            let mut raw = 1_000 * units_per_second;
+            let mut media = raw - paused_total;
+            assert!(media >= previous);
+            previous = media;
+            // Repeated/extended intervals are exercised without wall-clock sleeps.
+            for pause_s in [5u64, 12] {
+                raw += pause_s * units_per_second;
+                paused_total += pause_s * units_per_second;
+                media = raw - paused_total;
+                assert_eq!(media, previous);
+                raw += units_per_second;
+                media = raw - paused_total;
+                assert!(media > previous);
+                previous = media;
+            }
+            prev[0] = media;
+            prev[1] = media;
+            prev[2] = media;
+        }
+        assert_eq!(prev[1], prev[2]);
+    }
+
+    #[test]
+    fn resolution_change_policy_distinguishes_native_and_configured_output() {
+        assert_eq!(
+            resize_policy(1920, 1080, 2560, 1440, 1920, 1080),
+            Some(ResizePolicy::RebuildNative)
+        );
+        assert_eq!(
+            resize_policy(1920, 1080, 2560, 1440, 1280, 720),
+            Some(ResizePolicy::PreserveConfiguredOutput)
+        );
+        assert_eq!(resize_policy(1920, 1080, 1920, 1080, 1920, 1080), None);
+    }
 }

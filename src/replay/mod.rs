@@ -14,9 +14,9 @@ use crate::storage::{
 use crossbeam_channel::{bounded, Receiver, Sender};
 use std::collections::VecDeque;
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -89,6 +89,13 @@ struct ReplaySnapshot {
 
 struct BoundaryCutRequest {
     reply_tx: Sender<Result<ReplaySnapshot>>,
+    state: Arc<AtomicU8>,
+}
+
+fn claim_boundary_cut(req: &BoundaryCutRequest) -> bool {
+    req.state
+        .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
 }
 
 /// Pure, unit-testable state machine managing hard replay-buffer generations/epochs.
@@ -251,16 +258,39 @@ impl ReplayEngine {
         let ctr = Arc::clone(&counters);
         let cfg = settings.clone();
         let buf_dir_clone = buffer_dir.clone();
+        let (ready_tx, ready_rx) = bounded(1);
 
         let join = thread::Builder::new()
             .name("fv-replay".into())
             .spawn(move || {
-                if let Err(e) =
-                    run_replay_loop(cfg, buf_dir_clone, audio_controls, sf, sh, ga, cut_rx, ctr)
-                {
+                if let Err(e) = run_replay_loop(
+                    cfg,
+                    buf_dir_clone,
+                    audio_controls,
+                    sf,
+                    sh,
+                    ga,
+                    cut_rx,
+                    ctr,
+                    ready_tx,
+                ) {
                     warn!("Instant Replay loop exited with error: {e}");
                 }
             })?;
+
+        match ready_rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                stop_flag.store(true, Ordering::Release);
+                let _ = join.join();
+                return Err(e);
+            }
+            Err(_) => {
+                stop_flag.store(true, Ordering::Release);
+                let _ = join.join();
+                return Err(FrameVaultError::ReplayUnavailable);
+            }
+        }
 
         Ok(Self {
             stop_flag,
@@ -293,13 +323,23 @@ impl ReplayEngine {
             .map_err(|_| FrameVaultError::ReplayUnavailable)?;
 
         let (reply_tx, reply_rx) = bounded::<Result<ReplaySnapshot>>(1);
+        let state = Arc::new(AtomicU8::new(0));
         self.cut_tx
-            .send(BoundaryCutRequest { reply_tx })
+            .send(BoundaryCutRequest {
+                reply_tx,
+                state: Arc::clone(&state),
+            })
             .map_err(|_| FrameVaultError::ReplayUnavailable)?;
-
-        let mut snap = reply_rx
-            .recv_timeout(Duration::from_secs(5))
-            .map_err(|_| FrameVaultError::ReplayUnavailable)??;
+        let mut snap = match reply_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(result) => result?,
+            Err(_) => match state.compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Err(FrameVaultError::ReplayUnavailable),
+                Err(1) => reply_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .map_err(|_| FrameVaultError::ReplayUnavailable)??,
+                Err(_) => return Err(FrameVaultError::ReplayUnavailable),
+            },
+        };
         snap.mux_config.format = format;
         Ok(snap)
     }
@@ -386,7 +426,7 @@ impl ReplayEngine {
     }
 
     pub fn stop(mut self) {
-        self.stop_flag.store(true, Ordering::Relaxed);
+        self.stop_flag.store(true, Ordering::Release);
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
@@ -400,7 +440,7 @@ impl ReplayEngine {
 
 impl Drop for ReplayEngine {
     fn drop(&mut self) {
-        self.stop_flag.store(true, Ordering::Relaxed);
+        self.stop_flag.store(true, Ordering::Release);
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
@@ -480,13 +520,11 @@ fn recover_optimus_readback(
 ) -> bool {
     let result = cap.recover().and_then(|()| {
         if cap.width() != expected_w || cap.height() != expected_h {
-            warn!(
-                expected_w,
-                expected_h,
-                width = cap.width(),
-                height = cap.height(),
-                "Capture dimensions changed during recovery"
-            );
+            return Err(FrameVaultError::OptimusTransfer(format!(
+                "Capture resolution changed to {}x{}; replay segment finalized safely",
+                cap.width(),
+                cap.height()
+            )));
         }
         OptimusReadbackStage::new(
             cap.device().clone(),
@@ -502,6 +540,10 @@ fn recover_optimus_readback(
         }
         Err(e) => {
             warn!("Capture/readback recovery failed; retrying: {e}");
+            if e.to_string().contains("resolution changed") {
+                stop_flag.store(true, Ordering::Release);
+                return false;
+            }
             if !stop_flag.load(Ordering::Relaxed) {
                 thread::sleep(Duration::from_millis(250));
             }
@@ -522,13 +564,11 @@ fn recover_direct_bridge(
 ) -> bool {
     let result = cap.recover().and_then(|()| {
         if cap.width() != expected_w || cap.height() != expected_h {
-            warn!(
-                expected_w,
-                expected_h,
-                width = cap.width(),
-                height = cap.height(),
-                "Capture dimensions changed during recovery"
-            );
+            return Err(FrameVaultError::OptimusTransfer(format!(
+                "Capture resolution changed to {}x{}; replay segment finalized safely",
+                cap.width(),
+                cap.height()
+            )));
         }
         OptimusFrameBridge::new(
             cap.display.adapter_luid,
@@ -548,6 +588,10 @@ fn recover_direct_bridge(
         }
         Err(e) => {
             warn!("Capture/bridge recovery failed; retrying: {e}");
+            if e.to_string().contains("resolution changed") {
+                stop_flag.store(true, Ordering::Release);
+                return false;
+            }
             if !stop_flag.load(Ordering::Relaxed) {
                 thread::sleep(Duration::from_millis(250));
             }
@@ -566,9 +610,21 @@ fn run_replay_loop(
     generation_atomic: Arc<AtomicU64>,
     cut_rx: Receiver<BoundaryCutRequest>,
     counters: Arc<PerfCounters>,
+    ready_tx: Sender<Result<()>>,
 ) -> Result<()> {
-    let disp = find_display(&settings.selected_display)?;
-    let (nv_device, nv_context, nv_name, nv_luid, _vram) = create_nvidia_d3d11_device()?;
+    macro_rules! init_try {
+        ($expr:expr) => {
+            match $expr {
+                Ok(value) => value,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(FrameVaultError::RecordingState(e.to_string())));
+                    return Err(e);
+                }
+            }
+        };
+    }
+    let disp = init_try!(find_display(&settings.selected_display));
+    let (nv_device, nv_context, nv_name, nv_luid, _vram) = init_try!(create_nvidia_d3d11_device());
     let same_adapter = luid_eq(disp.adapter_luid, nv_luid);
     info!(
         monitor = %disp.device_name,
@@ -579,7 +635,7 @@ fn run_replay_loop(
         "Starting Instant Replay engine"
     );
 
-    let capture = DisplayCapture::open(disp)?;
+    let capture = init_try!(DisplayCapture::open(disp));
     let in_w = capture.width();
     let in_h = capture.height();
     let (out_w, out_h) = settings.replay.resolution.resolve(
@@ -590,7 +646,7 @@ fn run_replay_loop(
     );
     let target_fps = settings.replay.fps.resolve(settings.replay.custom_fps);
 
-    let mut encoder = NvencEncoder::new(
+    let mut encoder = init_try!(NvencEncoder::new(
         &nv_device,
         &nv_context,
         EncoderConfig {
@@ -604,11 +660,11 @@ fn run_replay_loop(
             bitrate_mbps: settings.replay.bitrate_mbps,
             gop_seconds: SEGMENT_DURATION_SEC as u32,
         },
-    )?;
+    ));
 
     let clock = QpcClock::new();
     let (audio_tx, audio_rx) = crossbeam_channel::bounded::<AudioPacket>(512);
-    let audio_session = AudioSession::start(
+    let audio_session = init_try!(AudioSession::start(
         &settings.audio,
         audio_controls,
         settings.replay.include_system_audio,
@@ -617,7 +673,9 @@ fn run_replay_loop(
         settings.replay.audio_bitrate_kbps,
         clock,
         audio_tx,
-    )?;
+    ));
+
+    let _ = ready_tx.send(Ok(()));
 
     {
         if let Ok(mut g) = shared.lock() {
@@ -692,6 +750,9 @@ fn run_replay_loop(
          need_idr: &mut bool,
          audio_min_pts_100ns: &mut u64,
          deferred_audio: &mut VecDeque<AudioPacket>| {
+            if !claim_boundary_cut(&req) {
+                return;
+            }
             let boundary_pts = clock.elapsed_100ns();
             // Drain audio packets belonging strictly to the closing generation.
             while let Ok(pkt) = audio_rx.try_recv() {
@@ -906,9 +967,6 @@ fn run_replay_loop(
                             };
                             match readback.readback_into(tex, &mut buf) {
                                 Ok(true) => {
-                                    frame_dirty = false;
-                                    sent_once = true;
-                                    ctr_cap.captured_frames.fetch_add(1, Ordering::Relaxed);
                                     if let Err(err) = frame_tx.try_send(ReplayFrame::Pixels {
                                         data: buf,
                                         pts_100ns,
@@ -918,6 +976,10 @@ fn run_replay_loop(
                                             let _ = ptx_cap.try_send(data);
                                         }
                                         ctr_cap.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                                    } else {
+                                        frame_dirty = false;
+                                        sent_once = true;
+                                        ctr_cap.captured_frames.fetch_add(1, Ordering::Relaxed);
                                     }
                                 }
                                 Ok(false) => {
@@ -1236,6 +1298,7 @@ fn run_replay_loop(
 
     drop(frame_rx_opt);
     if let Some(cj) = cap_join.take() {
+        stop_flag.store(true, Ordering::Release);
         let _ = cj.join();
     }
     finalize_seg(
@@ -1283,8 +1346,51 @@ fn remux_segments(
     out_path: &Path,
     config: MuxConfig,
 ) -> Result<f64> {
-    let mut muxer = create_muxer(out_path, config)?;
-    let mut records = Vec::<(u8, u8, u64, Vec<u8>)>::new();
+    let temp_path = out_path.with_file_name(format!(
+        "{}.fvtmp",
+        out_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("replay")
+    ));
+    let _ = fs::remove_file(&temp_path);
+    let result = remux_segments_to_temp(
+        segments,
+        expected_generation_id,
+        cutoff_pts,
+        end_pts,
+        &temp_path,
+        config,
+    );
+    match result {
+        Ok(duration) => {
+            if let Err(e) = fs::rename(&temp_path, out_path) {
+                let _ = fs::remove_file(&temp_path);
+                Err(e.into())
+            } else {
+                let _ = crate::storage::recent::record_owned_capture(out_path);
+                Ok(duration)
+            }
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&temp_path);
+            Err(e)
+        }
+    }
+}
+
+fn remux_segments_to_temp(
+    segments: &[SegmentMeta],
+    expected_generation_id: u64,
+    cutoff_pts: u64,
+    end_pts: u64,
+    out_path: &Path,
+    config: MuxConfig,
+) -> Result<f64> {
+    let mut max_video_pts = 0u64;
+    let mut first_at_cutoff = None;
+    let mut first_keyframe = None;
+    let mut global_index = 0usize;
     for seg in segments {
         if seg.generation_id != expected_generation_id {
             continue;
@@ -1306,74 +1412,107 @@ fn remux_segments(
             let flag = hdr[1];
             let pts = u64::from_le_bytes(hdr[2..10].try_into().unwrap_or([0; 8]));
             let len = u32::from_le_bytes(hdr[10..14].try_into().unwrap_or([0; 4])) as usize;
-            let mut data = vec![0; len];
-            if r.read_exact(&mut data).is_err() {
-                break;
-            }
             if pts <= end_pts {
-                records.push((tag, flag, pts, data));
+                if tag == TAG_VIDEO {
+                    max_video_pts = max_video_pts.max(pts);
+                    if flag != 0 {
+                        first_keyframe.get_or_insert(global_index);
+                        if pts >= cutoff_pts {
+                            first_at_cutoff.get_or_insert(global_index);
+                        }
+                    }
+                }
+                global_index += 1;
+            }
+            if r.seek(SeekFrom::Current(len as i64)).is_err() {
+                break;
             }
         }
     }
-    let max_video_pts = records
-        .iter()
-        .filter(|r| r.0 == TAG_VIDEO)
-        .map(|r| r.2)
-        .max()
-        .unwrap_or(0);
-    let first_at_cutoff = records
-        .iter()
-        .position(|r| r.0 == TAG_VIDEO && r.1 != 0 && r.2 >= cutoff_pts);
-    let first_keyframe = records.iter().position(|r| r.0 == TAG_VIDEO && r.1 != 0);
     let start_index = first_at_cutoff.or(first_keyframe);
+    let mut muxer = create_muxer(out_path, config)?;
     let mut base_pts: Option<u64> = None;
     let mut last_rel_pts: u64 = 0;
     let mut saw_keyframe = false;
     let mut video_frames_written = 0u64;
 
-    for (index, (tag, flag, pts, data)) in records.into_iter().enumerate() {
-        if start_index.is_none_or(|start| index < start) {
+    let mut index = 0usize;
+    let mut payload = Vec::new();
+    for seg in segments {
+        if seg.generation_id != expected_generation_id {
             continue;
         }
-        if tag == TAG_AUDIO && pts > max_video_pts.saturating_add(20_000_000) {
+        let Ok(file) = File::open(&seg.file.path) else {
+            continue;
+        };
+        let mut r = BufReader::with_capacity(128 * 1024, file);
+        let mut magic = [0; 4];
+        if r.read_exact(&mut magic).is_err() || &magic != SEG_MAGIC {
             continue;
         }
-        if tag == TAG_VIDEO {
-            let is_kf = flag != 0;
-            if !saw_keyframe {
-                if !is_kf {
-                    continue;
-                }
-                saw_keyframe = true;
-                base_pts = Some(pts);
+        loop {
+            let mut hdr = [0; 14];
+            if r.read_exact(&mut hdr).is_err() {
+                break;
             }
-            let rel_pts = pts.saturating_sub(base_pts.unwrap_or(pts));
-            last_rel_pts = last_rel_pts.max(rel_pts);
-            video_frames_written += 1;
-            let _ = muxer.write_video(&VideoPacket {
-                data,
-                pts_100ns: rel_pts,
-                dts_100ns: rel_pts,
-                is_keyframe: is_kf,
-            });
-        } else if tag == TAG_AUDIO && saw_keyframe {
-            let base = base_pts.unwrap_or(pts);
-            if pts < base {
+            let tag = hdr[0];
+            let flag = hdr[1];
+            let pts = u64::from_le_bytes(hdr[2..10].try_into().unwrap_or([0; 8]));
+            let len = u32::from_le_bytes(hdr[10..14].try_into().unwrap_or([0; 4])) as usize;
+            if pts > end_pts {
+                r.seek(SeekFrom::Current(len as i64))?;
                 continue;
             }
-            let rel_pts = pts.saturating_sub(base);
-            last_rel_pts = last_rel_pts.max(rel_pts);
-            let _ = muxer.write_audio(&AudioPacket {
-                track_index: flag as usize,
-                data,
-                pts_100ns: rel_pts,
-            });
+            let current = index;
+            index += 1;
+            if start_index.is_none_or(|start| current < start)
+                || (tag == TAG_AUDIO && pts > max_video_pts.saturating_add(20_000_000))
+            {
+                r.seek(SeekFrom::Current(len as i64))?;
+                continue;
+            }
+            payload.resize(len, 0);
+            r.read_exact(&mut payload)?;
+            if tag == TAG_VIDEO {
+                let is_kf = flag != 0;
+                if !saw_keyframe {
+                    if !is_kf {
+                        continue;
+                    }
+                    saw_keyframe = true;
+                    base_pts = Some(pts);
+                }
+                let rel_pts = pts.saturating_sub(base_pts.unwrap_or(pts));
+                last_rel_pts = last_rel_pts.max(rel_pts);
+                video_frames_written += 1;
+                muxer.write_video(&VideoPacket {
+                    data: std::mem::take(&mut payload),
+                    pts_100ns: rel_pts,
+                    dts_100ns: rel_pts,
+                    is_keyframe: is_kf,
+                })?;
+                payload = Vec::new();
+            } else if tag == TAG_AUDIO && saw_keyframe {
+                let base = base_pts.unwrap_or(pts);
+                if pts < base {
+                    continue;
+                }
+                let rel_pts = pts.saturating_sub(base);
+                last_rel_pts = last_rel_pts.max(rel_pts);
+                muxer.write_audio(&AudioPacket {
+                    track_index: flag as usize,
+                    data: std::mem::take(&mut payload),
+                    pts_100ns: rel_pts,
+                })?;
+                payload = Vec::new();
+            } else {
+                payload.clear();
+            }
         }
     }
 
     if video_frames_written == 0 {
         drop(muxer);
-        let _ = fs::remove_file(out_path);
         return Err(FrameVaultError::ReplayUnavailable);
     }
 
@@ -1399,6 +1538,116 @@ mod tests {
 
     fn test_sps_pps() -> Vec<u8> {
         vec![0, 0, 0, 1, 0x67, 0x64, 0, 0x20, 0, 0, 0, 1, 0x68, 0xEE]
+    }
+
+    #[test]
+    fn cancelled_boundary_cut_is_ignored_and_committed_cut_is_claimed() {
+        let (reply_tx, _reply_rx) = bounded(1);
+        let cancelled = BoundaryCutRequest {
+            reply_tx: reply_tx.clone(),
+            state: Arc::new(AtomicU8::new(2)),
+        };
+        assert!(!claim_boundary_cut(&cancelled));
+        assert_eq!(cancelled.state.load(Ordering::Acquire), 2);
+
+        let committed = BoundaryCutRequest {
+            reply_tx,
+            state: Arc::new(AtomicU8::new(0)),
+        };
+        assert!(claim_boundary_cut(&committed));
+        // Once committed, cancellation's 0 -> 2 transition fails deterministically.
+        assert!(committed
+            .state
+            .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)
+            .is_err());
+        assert_eq!(committed.state.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn remux_many_large_segments_streams_successfully() {
+        let dir = std::env::temp_dir().join(format!("fv_stream_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let mut segments = Vec::new();
+        for i in 0..12u64 {
+            let path = dir.join(format!("s{i}.fvseg"));
+            let mut w = BufWriter::new(File::create(&path).unwrap());
+            w.write_all(SEG_MAGIC).unwrap();
+            let packet = vec![i as u8; 1024 * 1024];
+            write_seg_video(&mut w, &packet, i * 10_000_000, true).unwrap();
+            w.flush().unwrap();
+            segments.push(SegmentMeta {
+                id: i,
+                generation_id: 1,
+                file: Arc::new(SegmentFile { path }),
+                start_pts_100ns: i * 10_000_000,
+                end_pts_100ns: i * 10_000_000,
+                size_bytes: 1024 * 1024,
+            });
+        }
+        let out = dir.join("stream.mp4");
+        let result = remux_segments(
+            &segments,
+            1,
+            0,
+            120_000_000,
+            &out,
+            MuxConfig {
+                format: ContainerFormat::Mp4,
+                codec: VideoCodec::H264,
+                width: 1280,
+                height: 720,
+                fps_num: 30,
+                fps_den: 1,
+                video_codec_config: test_sps_pps(),
+                audio_tracks: vec![],
+            },
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert!(fs::metadata(&out).unwrap().len() > 0);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failed_remux_cleans_temp_and_preserves_segments() {
+        let dir = std::env::temp_dir().join(format!("fv_failed_remux_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("source.fvseg");
+        write_test_segment(&path, 0, 1_000_000, 7);
+        let before = fs::read(&path).unwrap();
+        let file_ref = Arc::new(SegmentFile { path: path.clone() });
+        let seg = SegmentMeta {
+            id: 1,
+            generation_id: 1,
+            file: Arc::clone(&file_ref),
+            start_pts_100ns: 0,
+            end_pts_100ns: 1_000_000,
+            size_bytes: before.len() as u64,
+        };
+        let blocker = dir.join("blocked");
+        fs::create_dir(&blocker).unwrap();
+        let out = blocker.clone();
+        let result = remux_segments(
+            &[seg],
+            1,
+            0,
+            1_000_000,
+            &out,
+            MuxConfig {
+                format: ContainerFormat::Mp4,
+                codec: VideoCodec::H264,
+                width: 1280,
+                height: 720,
+                fps_num: 30,
+                fps_den: 1,
+                video_codec_config: test_sps_pps(),
+                audio_tracks: vec![],
+            },
+        );
+        assert!(result.is_err());
+        assert!(out.is_dir());
+        assert!(!dir.join("blocked.fvtmp").exists());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let _ = fs::remove_dir_all(dir);
     }
 
     fn write_test_segment(path: &Path, start_pts: u64, end_pts: u64, marker: u8) {
@@ -1477,7 +1726,12 @@ mod tests {
                 fps_num: 60,
                 fps_den: 1,
                 video_codec_config: test_sps_pps(),
-                audio_tracks: vec![],
+                audio_tracks: vec![AudioTrackConfig {
+                    sample_rate: 48_000,
+                    channels: 2,
+                    audio_specific_config: vec![0x11, 0x90],
+                    name: "test".into(),
+                }],
             },
         )
         .unwrap();

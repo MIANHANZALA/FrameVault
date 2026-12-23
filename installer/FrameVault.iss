@@ -2,7 +2,7 @@
 ; Build with: iscc installer\FrameVault.iss
 
 #define MyAppName "FrameVault"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.0.1"
 #define MyAppPublisher "FrameVault Contributors"
 #define MyAppExeName "framevault.exe"
 

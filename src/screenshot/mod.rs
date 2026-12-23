@@ -84,6 +84,7 @@ pub fn capture_screenshot(display_name: &str, output_dir: &Path) -> Result<PathB
     let filename = generate_capture_filename("FrameVault_Shot", "png");
     let out_path = output_dir.join(filename);
     write_png(&out_path, w, h, &rgba)?;
+    let _ = crate::storage::recent::record_owned_capture(&out_path);
     Ok(out_path)
 }
 

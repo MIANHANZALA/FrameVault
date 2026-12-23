@@ -16,6 +16,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tracing::{info, warn};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineRunState {
+    Idle,
+    Starting,
+    Active,
+    Stopping,
+    Error(String),
+}
+
 /// Decoupled application engine controller owned independently of UI rendering.
 pub struct EngineController {
     pub settings: AppSettings,
@@ -26,6 +35,8 @@ pub struct EngineController {
     pub audio_controls: Arc<SharedAudioControls>,
     pub recording: Option<RecordingSession>,
     pub replay: Option<ReplayEngine>,
+    recording_state: EngineRunState,
+    replay_state: EngineRunState,
     pub recent: Vec<RecentCapture>,
     pub last_status: String,
     pub last_error: Option<String>,
@@ -70,6 +81,8 @@ impl EngineController {
             audio_controls,
             recording: None,
             replay: None,
+            recording_state: EngineRunState::Idle,
+            replay_state: EngineRunState::Idle,
             recent,
             last_status: "Ready".to_string(),
             last_error: None,
@@ -91,6 +104,13 @@ impl EngineController {
 
     pub fn is_recording(&self) -> bool {
         self.recording.is_some()
+    }
+
+    pub fn recording_state(&self) -> EngineRunState {
+        self.recording_state.clone()
+    }
+    pub fn replay_state(&self) -> EngineRunState {
+        self.replay_state.clone()
     }
 
     pub fn is_replay_running(&self) -> bool {
@@ -152,14 +172,17 @@ impl EngineController {
             self.last_status = "NVENC Unavailable".to_string();
             return;
         }
+        self.recording_state = EngineRunState::Starting;
         match RecordingSession::start(&self.settings, Arc::clone(&self.audio_controls)) {
             Ok(session) => {
                 info!(path = %session.output_path.display(), "Manual recording started");
                 self.recording = Some(session);
+                self.recording_state = EngineRunState::Active;
                 self.last_error = None;
                 self.last_status = "Recording".to_string();
             }
             Err(e) => {
+                self.recording_state = EngineRunState::Error(e.to_string());
                 warn!("Failed to start recording: {e}");
                 self.last_error = Some(e.to_string());
                 self.last_status = "Recording Error".to_string();
@@ -168,10 +191,14 @@ impl EngineController {
     }
 
     pub fn stop_recording(&mut self) {
+        if self.recording.is_some() {
+            self.recording_state = EngineRunState::Stopping;
+        }
         if let Some(session) = self.recording.take() {
             match session.stop() {
                 Ok(res) => {
                     self.last_error = None;
+                    self.recording_state = EngineRunState::Idle;
                     self.last_status = format!(
                         "Saved {}",
                         res.path
@@ -182,6 +209,7 @@ impl EngineController {
                     self.refresh_recent();
                 }
                 Err(e) => {
+                    self.recording_state = EngineRunState::Error(e.to_string());
                     self.last_error = Some(e.to_string());
                     self.last_status = "Save Error".to_string();
                 }
@@ -194,7 +222,9 @@ impl EngineController {
         if enabled {
             self.start_replay_internal();
         } else if let Some(r) = self.replay.take() {
+            self.replay_state = EngineRunState::Stopping;
             r.stop();
+            self.replay_state = EngineRunState::Idle;
             self.last_status = "Instant Replay paused".to_string();
         }
         let _ = self.save_settings();
@@ -202,7 +232,9 @@ impl EngineController {
 
     pub fn restart_replay_if_enabled(&mut self) {
         if let Some(r) = self.replay.take() {
+            self.replay_state = EngineRunState::Stopping;
             r.stop();
+            self.replay_state = EngineRunState::Idle;
         }
         if self.settings.replay.enabled {
             self.start_replay_internal();
@@ -213,13 +245,16 @@ impl EngineController {
         if self.replay.is_some() || self.nvenc.is_err() {
             return;
         }
+        self.replay_state = EngineRunState::Starting;
         match ReplayEngine::start(&self.settings, Arc::clone(&self.audio_controls)) {
             Ok(engine) => {
                 self.replay = Some(engine);
+                self.replay_state = EngineRunState::Active;
                 self.last_error = None;
                 self.last_status = "Replay buffer active".to_string();
             }
             Err(e) => {
+                self.replay_state = EngineRunState::Error(e.to_string());
                 self.last_error = Some(e.to_string());
                 self.last_status = "Replay unavailable".to_string();
             }
@@ -315,10 +350,14 @@ impl EngineController {
 
     pub fn shutdown(&mut self) {
         if let Some(rec) = self.recording.take() {
+            self.recording_state = EngineRunState::Stopping;
             let _ = rec.stop();
+            self.recording_state = EngineRunState::Idle;
         }
         if let Some(rep) = self.replay.take() {
+            self.replay_state = EngineRunState::Stopping;
             rep.stop();
+            self.replay_state = EngineRunState::Idle;
         }
         let _ = self.settings.save();
     }

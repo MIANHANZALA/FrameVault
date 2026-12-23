@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="https://github.com/MIANHANZALA/FrameVault/actions/workflows/windows-ci.yml"><img src="https://github.com/MIANHANZALA/FrameVault/actions/workflows/windows-ci.yml/badge.svg" alt="Windows CI" /></a>
-  <a href="https://github.com/MIANHANZALA/FrameVault/releases/latest"><img src="https://img.shields.io/badge/release-v1.0.0-76B900?style=flat-square" alt="Release v1.0.0" /></a>
+  <a href="https://github.com/MIANHANZALA/FrameVault/releases/latest"><img src="https://img.shields.io/badge/release-v1.0.1-76B900?style=flat-square" alt="Release v1.0.1" /></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6?style=flat-square" alt="Windows 10/11 x64" />
   <img src="https://img.shields.io/badge/GPU-NVIDIA%20NVENC-76B900?style=flat-square" alt="NVIDIA NVENC" />
   <img src="https://img.shields.io/badge/language-Rust-DEA584?style=flat-square" alt="Rust" />
