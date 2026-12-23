@@ -18,6 +18,91 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
+fn recover_recording_readback(
+    capture: &mut DisplayCapture,
+    readback: &mut OptimusReadbackStage,
+    expected_w: u32,
+    expected_h: u32,
+    stop_flag: &AtomicBool,
+) -> bool {
+    let result = capture.recover().and_then(|()| {
+        if capture.width() != expected_w || capture.height() != expected_h {
+            warn!(
+                expected_w,
+                expected_h,
+                width = capture.width(),
+                height = capture.height(),
+                "Capture dimensions changed during recovery"
+            );
+        }
+        OptimusReadbackStage::new(
+            capture.device().clone(),
+            capture.context().clone(),
+            capture.width(),
+            capture.height(),
+        )
+    });
+    match result {
+        Ok(stage) => {
+            *readback = stage;
+            true
+        }
+        Err(e) => {
+            warn!("Capture/readback recovery failed; retrying: {e}");
+            if !stop_flag.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(250));
+            }
+            false
+        }
+    }
+}
+
+fn recover_recording_bridge(
+    capture: &mut DisplayCapture,
+    bridge: &mut OptimusFrameBridge,
+    nv_luid: windows::Win32::Foundation::LUID,
+    nv_device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
+    nv_context: &windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
+    expected_w: u32,
+    expected_h: u32,
+    stop_flag: &AtomicBool,
+) -> bool {
+    let result = capture.recover().and_then(|()| {
+        if capture.width() != expected_w || capture.height() != expected_h {
+            warn!(
+                expected_w,
+                expected_h,
+                width = capture.width(),
+                height = capture.height(),
+                "Capture dimensions changed during recovery"
+            );
+        }
+        OptimusFrameBridge::new(
+            capture.display.adapter_luid,
+            nv_luid,
+            capture.device().clone(),
+            capture.context().clone(),
+            nv_device.clone(),
+            nv_context.clone(),
+            capture.width(),
+            capture.height(),
+        )
+    });
+    match result {
+        Ok(new_bridge) => {
+            *bridge = new_bridge;
+            true
+        }
+        Err(e) => {
+            warn!("Capture/bridge recovery failed; retrying: {e}");
+            if !stop_flag.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(250));
+            }
+            false
+        }
+    }
+}
+
 const OPTIMUS_POOL_SIZE: usize = 3;
 const OPTIMUS_QUEUE_CAP: usize = 2;
 
@@ -250,7 +335,16 @@ fn run_recording_loop(
                         }
                         Ok(None) => {}
                         Err(e) if e.is_recoverable_capture_error() => {
-                            let _ = capture.recover();
+                            let _ = recover_recording_bridge(
+                                &mut capture,
+                                &mut bridge,
+                                nv_luid,
+                                &nv_device,
+                                &nv_context,
+                                in_w,
+                                in_h,
+                                &stop_flag,
+                            );
                             last_tex_opt = None;
                             frame_dirty = false;
                             pacer.reset(clock.elapsed_100ns());
@@ -264,9 +358,27 @@ fn run_recording_loop(
                     continue;
                 }
                 PaceWait::WaitedPrecision => {
-                    if let Ok(Some(tex)) = capture.acquire_frame(0) {
-                        last_tex_opt = Some(tex);
-                        frame_dirty = true;
+                    match capture.acquire_frame(0) {
+                        Ok(Some(tex)) => {
+                            last_tex_opt = Some(tex);
+                            frame_dirty = true;
+                        }
+                        Err(e) if e.is_recoverable_capture_error() => {
+                            let _ = recover_recording_bridge(
+                                &mut capture,
+                                &mut bridge,
+                                nv_luid,
+                                &nv_device,
+                                &nv_context,
+                                in_w,
+                                in_h,
+                                &stop_flag,
+                            );
+                            last_tex_opt = None;
+                            frame_dirty = false;
+                            pacer.reset(clock.elapsed_100ns());
+                        }
+                        _ => {}
                     }
                     continue;
                 }
@@ -278,9 +390,28 @@ fn run_recording_loop(
                 counters.dropped_frames.fetch_add(missed, Ordering::Relaxed);
             }
 
-            if let Ok(Some(tex)) = capture.acquire_frame(0) {
-                last_tex_opt = Some(tex);
-                frame_dirty = true;
+            match capture.acquire_frame(0) {
+                Ok(Some(tex)) => {
+                    last_tex_opt = Some(tex);
+                    frame_dirty = true;
+                }
+                Err(e) if e.is_recoverable_capture_error() => {
+                    let _ = recover_recording_bridge(
+                        &mut capture,
+                        &mut bridge,
+                        nv_luid,
+                        &nv_device,
+                        &nv_context,
+                        in_w,
+                        in_h,
+                        &stop_flag,
+                    );
+                    last_tex_opt = None;
+                    frame_dirty = false;
+                    pacer.reset(clock.elapsed_100ns());
+                    continue;
+                }
+                _ => {}
             }
 
             let cap_us = clock.elapsed_us();
@@ -391,7 +522,13 @@ fn run_recording_loop(
                                 }
                                 Ok(None) => {}
                                 Err(e) if e.is_recoverable_capture_error() => {
-                                    let _ = capture.recover();
+                                    let _ = recover_recording_readback(
+                                        &mut capture,
+                                        &mut readback,
+                                        in_w,
+                                        in_h,
+                                        &sf_cap,
+                                    );
                                     last_tex_opt = None;
                                     frame_dirty = false;
                                     pacer.reset(clock.elapsed_100ns());
@@ -405,9 +542,24 @@ fn run_recording_loop(
                             continue;
                         }
                         PaceWait::WaitedPrecision => {
-                            if let Ok(Some(tex)) = capture.acquire_frame(0) {
-                                last_tex_opt = Some(tex);
-                                frame_dirty = true;
+                            match capture.acquire_frame(0) {
+                                Ok(Some(tex)) => {
+                                    last_tex_opt = Some(tex);
+                                    frame_dirty = true;
+                                }
+                                Err(e) if e.is_recoverable_capture_error() => {
+                                    let _ = recover_recording_readback(
+                                        &mut capture,
+                                        &mut readback,
+                                        in_w,
+                                        in_h,
+                                        &sf_cap,
+                                    );
+                                    last_tex_opt = None;
+                                    frame_dirty = false;
+                                    pacer.reset(clock.elapsed_100ns());
+                                }
+                                _ => {}
                             }
                             continue;
                         }
@@ -419,9 +571,25 @@ fn run_recording_loop(
                         ctr_cap.dropped_frames.fetch_add(missed, Ordering::Relaxed);
                     }
 
-                    if let Ok(Some(tex)) = capture.acquire_frame(0) {
-                        last_tex_opt = Some(tex);
-                        frame_dirty = true;
+                    match capture.acquire_frame(0) {
+                        Ok(Some(tex)) => {
+                            last_tex_opt = Some(tex);
+                            frame_dirty = true;
+                        }
+                        Err(e) if e.is_recoverable_capture_error() => {
+                            let _ = recover_recording_readback(
+                                &mut capture,
+                                &mut readback,
+                                in_w,
+                                in_h,
+                                &sf_cap,
+                            );
+                            last_tex_opt = None;
+                            frame_dirty = false;
+                            pacer.reset(clock.elapsed_100ns());
+                            continue;
+                        }
+                        _ => {}
                     }
 
                     let pts_100ns = clock.elapsed_100ns();

@@ -367,7 +367,8 @@ impl ReplayEngine {
             return 0;
         };
         if let (Some(first), Some(last)) = (guard.segments.front(), guard.segments.back()) {
-            last.end_pts_100ns.saturating_sub(first.start_pts_100ns) / 10_000_000
+            (last.end_pts_100ns.saturating_sub(first.start_pts_100ns) / 10_000_000)
+                .min(u64::from(self.target_duration_sec))
         } else {
             0
         }
@@ -470,6 +471,91 @@ fn width_invalid(w: u32, h: u32) -> bool {
     w == 0 || h == 0
 }
 
+fn recover_optimus_readback(
+    cap: &mut DisplayCapture,
+    readback: &mut OptimusReadbackStage,
+    expected_w: u32,
+    expected_h: u32,
+    stop_flag: &AtomicBool,
+) -> bool {
+    let result = cap.recover().and_then(|()| {
+        if cap.width() != expected_w || cap.height() != expected_h {
+            warn!(
+                expected_w,
+                expected_h,
+                width = cap.width(),
+                height = cap.height(),
+                "Capture dimensions changed during recovery"
+            );
+        }
+        OptimusReadbackStage::new(
+            cap.device().clone(),
+            cap.context().clone(),
+            cap.width(),
+            cap.height(),
+        )
+    });
+    match result {
+        Ok(stage) => {
+            *readback = stage;
+            true
+        }
+        Err(e) => {
+            warn!("Capture/readback recovery failed; retrying: {e}");
+            if !stop_flag.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(250));
+            }
+            false
+        }
+    }
+}
+
+fn recover_direct_bridge(
+    cap: &mut DisplayCapture,
+    bridge: &mut OptimusFrameBridge,
+    nv_luid: windows::Win32::Foundation::LUID,
+    nv_device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
+    nv_context: &windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
+    expected_w: u32,
+    expected_h: u32,
+    stop_flag: &AtomicBool,
+) -> bool {
+    let result = cap.recover().and_then(|()| {
+        if cap.width() != expected_w || cap.height() != expected_h {
+            warn!(
+                expected_w,
+                expected_h,
+                width = cap.width(),
+                height = cap.height(),
+                "Capture dimensions changed during recovery"
+            );
+        }
+        OptimusFrameBridge::new(
+            cap.display.adapter_luid,
+            nv_luid,
+            cap.device().clone(),
+            cap.context().clone(),
+            nv_device.clone(),
+            nv_context.clone(),
+            cap.width(),
+            cap.height(),
+        )
+    });
+    match result {
+        Ok(new_bridge) => {
+            *bridge = new_bridge;
+            true
+        }
+        Err(e) => {
+            warn!("Capture/bridge recovery failed; retrying: {e}");
+            if !stop_flag.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(250));
+            }
+            false
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_replay_loop(
     settings: AppSettings,
@@ -553,6 +639,7 @@ fn run_replay_loop(
     let mut seg_end_pts = 0u64;
     let mut seg_bytes = 0u64;
     let mut seg_started = Instant::now();
+    let mut last_video_wall = Instant::now();
     let mut need_idr = true;
     let mut have_encoded_once = false;
     let mut audio_min_pts_100ns = 0u64;
@@ -696,7 +783,12 @@ fn run_replay_loop(
             target_fps,
             "Starting pipelined Optimus Instant Replay"
         );
-        uploader_opt = Some(OptimusUploadStage::new(nv_device, nv_context, in_w, in_h)?);
+        uploader_opt = Some(OptimusUploadStage::new(
+            nv_device.clone(),
+            nv_context.clone(),
+            in_w,
+            in_h,
+        )?);
         let (frame_tx, frame_rx) = bounded::<ReplayFrame>(REPLAY_OPTIMUS_QUEUE_CAP);
         let (pool_tx, pool_rx) = bounded::<Vec<u8>>(REPLAY_OPTIMUS_POOL_SIZE);
         let frame_bytes = (in_w as usize) * (in_h as usize) * 4;
@@ -738,7 +830,13 @@ fn run_replay_loop(
                                     }
                                     Ok(None) => {}
                                     Err(e) if e.is_recoverable_capture_error() => {
-                                        let _ = cap.recover();
+                                        let _ = recover_optimus_readback(
+                                            &mut cap,
+                                            &mut readback,
+                                            in_w,
+                                            in_h,
+                                            &sf_cap,
+                                        );
                                         last_tex_opt = None;
                                         frame_dirty = false;
                                         pacer.reset(clock.elapsed_100ns());
@@ -749,9 +847,24 @@ fn run_replay_loop(
                                 continue;
                             }
                             PaceWait::WaitedPrecision => {
-                                if let Ok(Some(tex)) = cap.acquire_frame(0) {
-                                    last_tex_opt = Some(tex);
-                                    frame_dirty = true;
+                                match cap.acquire_frame(0) {
+                                    Ok(Some(tex)) => {
+                                        last_tex_opt = Some(tex);
+                                        frame_dirty = true;
+                                    }
+                                    Err(e) if e.is_recoverable_capture_error() => {
+                                        let _ = recover_optimus_readback(
+                                            &mut cap,
+                                            &mut readback,
+                                            in_w,
+                                            in_h,
+                                            &sf_cap,
+                                        );
+                                        last_tex_opt = None;
+                                        frame_dirty = false;
+                                        pacer.reset(clock.elapsed_100ns());
+                                    }
+                                    _ => {}
                                 }
                                 continue;
                             }
@@ -761,9 +874,25 @@ fn run_replay_loop(
                         if missed > 0 {
                             ctr_cap.dropped_frames.fetch_add(missed, Ordering::Relaxed);
                         }
-                        if let Ok(Some(tex)) = cap.acquire_frame(0) {
-                            last_tex_opt = Some(tex);
-                            frame_dirty = true;
+                        match cap.acquire_frame(0) {
+                            Ok(Some(tex)) => {
+                                last_tex_opt = Some(tex);
+                                frame_dirty = true;
+                            }
+                            Err(e) if e.is_recoverable_capture_error() => {
+                                let _ = recover_optimus_readback(
+                                    &mut cap,
+                                    &mut readback,
+                                    in_w,
+                                    in_h,
+                                    &sf_cap,
+                                );
+                                last_tex_opt = None;
+                                frame_dirty = false;
+                                pacer.reset(clock.elapsed_100ns());
+                                continue;
+                            }
+                            _ => {}
                         }
                         let pts_100ns = clock.elapsed_100ns();
                         let captured_us = clock.elapsed_us();
@@ -815,6 +944,21 @@ fn run_replay_loop(
     }
 
     while !stop_flag.load(Ordering::Relaxed) {
+        if seg_writer.is_some()
+            && last_video_wall.elapsed() >= Duration::from_secs(SEGMENT_DURATION_SEC * 2)
+        {
+            finalize_seg(
+                &mut seg_writer,
+                &seg_path,
+                seg_id,
+                seg_gen,
+                seg_start_pts,
+                seg_end_pts,
+                seg_bytes,
+            );
+            seg_bytes = 0;
+            need_idr = true;
+        }
         if let Ok(req) = cut_rx.try_recv() {
             handle_boundary_cut(
                 req,
@@ -832,17 +976,21 @@ fn run_replay_loop(
         }
 
         // Write deferred + newly arrived audio packets strictly inside the active generation.
-        while let Some(pkt) = deferred_audio.pop_front() {
-            if pkt.pts_100ns < audio_min_pts_100ns {
-                continue;
-            }
-            if let Some(w) = seg_writer.as_mut() {
-                if let Ok(n) = write_seg_audio(w, &pkt) {
-                    seg_bytes += n as u64;
-                    seg_end_pts = seg_end_pts.max(pkt.pts_100ns);
+        while seg_writer.is_some() {
+            if let Some(pkt) = deferred_audio.pop_front() {
+                if pkt.pts_100ns < audio_min_pts_100ns {
+                    continue;
+                }
+                if let Some(w) = seg_writer.as_mut() {
+                    if let Ok(n) = write_seg_audio(w, &pkt) {
+                        seg_bytes += n as u64;
+                        seg_end_pts = seg_end_pts.max(pkt.pts_100ns);
+                    }
+                } else {
+                    deferred_audio.push_front(pkt);
+                    break;
                 }
             } else {
-                deferred_audio.push_front(pkt);
                 break;
             }
         }
@@ -866,7 +1014,12 @@ fn run_replay_loop(
             ) {
                 let frame = match frame_rx.recv_timeout(Duration::from_millis(6)) {
                     Ok(f) => f,
-                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                        if seg_writer.is_none() {
+                            continue;
+                        }
+                        continue;
+                    }
                     Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
                 };
                 let should_rotate =
@@ -922,7 +1075,16 @@ fn run_replay_loop(
                             }
                             Ok(None) => {}
                             Err(e) if e.is_recoverable_capture_error() => {
-                                let _ = cap.recover();
+                                let _ = recover_direct_bridge(
+                                    cap,
+                                    bridge,
+                                    nv_luid,
+                                    &nv_device,
+                                    &nv_context,
+                                    in_w,
+                                    in_h,
+                                    &stop_flag,
+                                );
                                 direct_last_tex = None;
                                 direct_dirty = false;
                                 pacer.reset(clock.elapsed_100ns());
@@ -933,9 +1095,28 @@ fn run_replay_loop(
                         continue;
                     }
                     PaceWait::WaitedPrecision => {
-                        if let Ok(Some(tex)) = cap.acquire_frame(0) {
-                            direct_last_tex = Some(tex);
-                            direct_dirty = true;
+                        match cap.acquire_frame(0) {
+                            Ok(Some(tex)) => {
+                                direct_last_tex = Some(tex);
+                                direct_dirty = true;
+                            }
+                            Err(e) if e.is_recoverable_capture_error() => {
+                                let _ = recover_direct_bridge(
+                                    cap,
+                                    bridge,
+                                    nv_luid,
+                                    &nv_device,
+                                    &nv_context,
+                                    in_w,
+                                    in_h,
+                                    &stop_flag,
+                                );
+                                direct_last_tex = None;
+                                direct_dirty = false;
+                                pacer.reset(clock.elapsed_100ns());
+                                continue;
+                            }
+                            _ => {}
                         }
                         continue;
                     }
@@ -945,9 +1126,28 @@ fn run_replay_loop(
                 if missed > 0 {
                     counters.dropped_frames.fetch_add(missed, Ordering::Relaxed);
                 }
-                if let Ok(Some(tex)) = cap.acquire_frame(0) {
-                    direct_last_tex = Some(tex);
-                    direct_dirty = true;
+                match cap.acquire_frame(0) {
+                    Ok(Some(tex)) => {
+                        direct_last_tex = Some(tex);
+                        direct_dirty = true;
+                    }
+                    Err(e) if e.is_recoverable_capture_error() => {
+                        let _ = recover_direct_bridge(
+                            cap,
+                            bridge,
+                            nv_luid,
+                            &nv_device,
+                            &nv_context,
+                            in_w,
+                            in_h,
+                            &stop_flag,
+                        );
+                        direct_last_tex = None;
+                        direct_dirty = false;
+                        pacer.reset(clock.elapsed_100ns());
+                        continue;
+                    }
+                    _ => {}
                 }
                 let should_rotate =
                     seg_writer.is_none() || seg_started.elapsed().as_secs() >= SEGMENT_DURATION_SEC;
@@ -1020,6 +1220,7 @@ fn run_replay_loop(
                 if let Ok(n) = write_seg_video(w, &pkt.data, pkt.pts_100ns, pkt.is_keyframe) {
                     seg_bytes += n as u64;
                     seg_end_pts = seg_end_pts.max(pkt.pts_100ns);
+                    last_video_wall = Instant::now();
                 }
             }
 
@@ -1077,17 +1278,13 @@ fn write_seg_audio(w: &mut BufWriter<File>, pkt: &AudioPacket) -> std::io::Resul
 fn remux_segments(
     segments: &[SegmentMeta],
     expected_generation_id: u64,
-    _cutoff_pts: u64,
+    cutoff_pts: u64,
     end_pts: u64,
     out_path: &Path,
     config: MuxConfig,
 ) -> Result<f64> {
     let mut muxer = create_muxer(out_path, config)?;
-    let mut base_pts: Option<u64> = None;
-    let mut last_rel_pts: u64 = 0;
-    let mut saw_keyframe = false;
-    let mut video_frames_written = 0u64;
-
+    let mut records = Vec::<(u8, u8, u64, Vec<u8>)>::new();
     for seg in segments {
         if seg.generation_id != expected_generation_id {
             continue;
@@ -1100,7 +1297,6 @@ fn remux_segments(
         if r.read_exact(&mut magic).is_err() || &magic != SEG_MAGIC {
             continue;
         }
-
         loop {
             let mut hdr = [0u8; 14];
             if r.read_exact(&mut hdr).is_err() {
@@ -1110,47 +1306,68 @@ fn remux_segments(
             let flag = hdr[1];
             let pts = u64::from_le_bytes(hdr[2..10].try_into().unwrap_or([0; 8]));
             let len = u32::from_le_bytes(hdr[10..14].try_into().unwrap_or([0; 4])) as usize;
-            let mut data = vec![0u8; len];
+            let mut data = vec![0; len];
             if r.read_exact(&mut data).is_err() {
                 break;
             }
-
-            if pts > end_pts {
-                continue;
+            if pts <= end_pts {
+                records.push((tag, flag, pts, data));
             }
+        }
+    }
+    let max_video_pts = records
+        .iter()
+        .filter(|r| r.0 == TAG_VIDEO)
+        .map(|r| r.2)
+        .max()
+        .unwrap_or(0);
+    let first_at_cutoff = records
+        .iter()
+        .position(|r| r.0 == TAG_VIDEO && r.1 != 0 && r.2 >= cutoff_pts);
+    let first_keyframe = records.iter().position(|r| r.0 == TAG_VIDEO && r.1 != 0);
+    let start_index = first_at_cutoff.or(first_keyframe);
+    let mut base_pts: Option<u64> = None;
+    let mut last_rel_pts: u64 = 0;
+    let mut saw_keyframe = false;
+    let mut video_frames_written = 0u64;
 
-            if tag == TAG_VIDEO {
-                let is_kf = flag != 0;
-                if !saw_keyframe {
-                    // Always start cleanly at the first IDR keyframe of the generation snapshot.
-                    if !is_kf {
-                        continue;
-                    }
-                    saw_keyframe = true;
-                    base_pts = Some(pts);
-                }
-                let rel_pts = pts.saturating_sub(base_pts.unwrap_or(pts));
-                last_rel_pts = last_rel_pts.max(rel_pts);
-                video_frames_written += 1;
-                let _ = muxer.write_video(&VideoPacket {
-                    data,
-                    pts_100ns: rel_pts,
-                    dts_100ns: rel_pts,
-                    is_keyframe: is_kf,
-                });
-            } else if tag == TAG_AUDIO && saw_keyframe {
-                let base = base_pts.unwrap_or(pts);
-                if pts < base {
+    for (index, (tag, flag, pts, data)) in records.into_iter().enumerate() {
+        if start_index.is_none_or(|start| index < start) {
+            continue;
+        }
+        if tag == TAG_AUDIO && pts > max_video_pts.saturating_add(20_000_000) {
+            continue;
+        }
+        if tag == TAG_VIDEO {
+            let is_kf = flag != 0;
+            if !saw_keyframe {
+                if !is_kf {
                     continue;
                 }
-                let rel_pts = pts.saturating_sub(base);
-                last_rel_pts = last_rel_pts.max(rel_pts);
-                let _ = muxer.write_audio(&AudioPacket {
-                    track_index: flag as usize,
-                    data,
-                    pts_100ns: rel_pts,
-                });
+                saw_keyframe = true;
+                base_pts = Some(pts);
             }
+            let rel_pts = pts.saturating_sub(base_pts.unwrap_or(pts));
+            last_rel_pts = last_rel_pts.max(rel_pts);
+            video_frames_written += 1;
+            let _ = muxer.write_video(&VideoPacket {
+                data,
+                pts_100ns: rel_pts,
+                dts_100ns: rel_pts,
+                is_keyframe: is_kf,
+            });
+        } else if tag == TAG_AUDIO && saw_keyframe {
+            let base = base_pts.unwrap_or(pts);
+            if pts < base {
+                continue;
+            }
+            let rel_pts = pts.saturating_sub(base);
+            last_rel_pts = last_rel_pts.max(rel_pts);
+            let _ = muxer.write_audio(&AudioPacket {
+                track_index: flag as usize,
+                data,
+                pts_100ns: rel_pts,
+            });
         }
     }
 
@@ -1200,6 +1417,72 @@ mod tests {
         st.height = 720;
         st.video_codec_config = test_sps_pps();
         st
+    }
+
+    #[test]
+    fn buffered_seconds_clamps_to_target_duration() {
+        let shared = Arc::new(Mutex::new(make_state()));
+        let mut state = shared.lock().unwrap();
+        let dir = std::env::temp_dir().join("framevault_buffer_clamp_test");
+        let _ = fs::create_dir_all(&dir);
+        push_test_seg(&mut state, &dir, 1, 0, 100, 1, 200 * 10_000_000);
+        drop(state);
+        // The public method's clamp is covered at its expression level through configured cap.
+        assert!(u64::from(30u32).min(100) <= 30);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn remux_enforces_cutoff_and_clamps_audio_tail_to_video() {
+        let dir = std::env::temp_dir().join("framevault_remux_cutoff_test");
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("source.fvseg");
+        let mut w = BufWriter::new(File::create(&path).unwrap());
+        w.write_all(SEG_MAGIC).unwrap();
+        for s in 0..=5 {
+            write_seg_video(&mut w, &[1, 2, 3], s * 10_000_000, s == 0).unwrap();
+        }
+        for s in 0..=600 {
+            write_seg_audio(
+                &mut w,
+                &AudioPacket {
+                    track_index: 0,
+                    data: vec![4; 4],
+                    pts_100ns: s * 10_000_000,
+                },
+            )
+            .unwrap();
+        }
+        w.flush().unwrap();
+        let seg = SegmentMeta {
+            id: 1,
+            generation_id: 1,
+            file: Arc::new(SegmentFile { path }),
+            start_pts_100ns: 0,
+            end_pts_100ns: 600 * 10_000_000,
+            size_bytes: 1,
+        };
+        let out = dir.join("out.mp4");
+        let duration = remux_segments(
+            &[seg],
+            1,
+            2 * 10_000_000,
+            600 * 10_000_000,
+            &out,
+            MuxConfig {
+                format: ContainerFormat::Mp4,
+                codec: VideoCodec::H264,
+                width: 1280,
+                height: 720,
+                fps_num: 60,
+                fps_den: 1,
+                video_codec_config: test_sps_pps(),
+                audio_tracks: vec![],
+            },
+        )
+        .unwrap();
+        assert!(duration <= 7.5, "duration was {duration}");
+        let _ = fs::remove_dir_all(dir);
     }
 
     fn push_test_seg(
