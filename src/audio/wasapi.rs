@@ -166,11 +166,15 @@ fn run_capture_impl(
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
 
-    let encoder = match MfAacEncoder::new(AUDIO_SAMPLE_RATE, AUDIO_CHANNELS, bitrate_kbps) {
-        Ok(e) => Some(e),
-        Err(err) => {
-            warn!(track = track_index, "AAC encoder init failed: {err}");
-            None
+    let encoder = if pcm_tx.is_some() {
+        None
+    } else {
+        match MfAacEncoder::new(AUDIO_SAMPLE_RATE, AUDIO_CHANNELS, bitrate_kbps) {
+            Ok(e) => Some(e),
+            Err(err) => {
+                warn!(track = track_index, "AAC encoder init failed: {err}");
+                None
+            }
         }
     };
 
@@ -454,31 +458,21 @@ fn capture_loop_once(
                             pcm_accum.clear();
                         }
                         pcm_accum.extend_from_slice(pcm_scratch);
-                        if let Some(tx) = pcm_tx {
-                            while pcm_accum.len() >= AAC_PCM_CHUNK_BYTES {
-                                let ts = accum_start_pts.unwrap_or(pts_100ns);
-                                let _ = tx.try_send(PcmChunk {
-                                    pts_100ns: ts,
-                                    data: pcm_accum[..AAC_PCM_CHUNK_BYTES].to_vec(),
-                                });
-                                pcm_accum.drain(..AAC_PCM_CHUNK_BYTES);
-                                *accum_start_pts = Some(ts + 213_333);
-                            }
-                        } else {
-                            flush_aac_chunks(
-                                encoder,
-                                track_index,
-                                pcm_accum,
-                                accum_start_pts,
-                                packet_tx,
-                            );
-                        }
+                        flush_pcm_or_aac(
+                            encoder,
+                            pcm_tx,
+                            track_index,
+                            pcm_accum,
+                            accum_start_pts,
+                            packet_tx,
+                            pts_100ns,
+                        );
                     }
                 }
 
                 // For loopback, Windows sends NO packets when nothing is playing on the endpoint.
                 // Emit continuous silence chunks aligned to the QPC clock so MP4/MKV audio stays in sync.
-                if is_loopback && !drained_any && encoder.is_some() {
+                if is_loopback && !drained_any && (encoder.is_some() || pcm_tx.is_some()) {
                     let now = clock.elapsed_100ns();
                     let chunks = resync_loopback_pacer(accum_start_pts, now);
                     if chunks == 0 {
@@ -486,12 +480,14 @@ fn capture_loop_once(
                     }
                     for _ in 0..chunks {
                         pcm_accum.resize(pcm_accum.len() + AAC_PCM_CHUNK_BYTES, 0);
-                        flush_aac_chunks(
+                        flush_pcm_or_aac(
                             encoder,
+                            pcm_tx,
                             track_index,
                             pcm_accum,
                             accum_start_pts,
                             packet_tx,
+                            now,
                         );
                     }
                 }
@@ -504,6 +500,31 @@ fn capture_loop_once(
             let _ = CloseHandle(ev);
         }
         loop_res
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flush_pcm_or_aac(
+    encoder: Option<&MfAacEncoder>,
+    pcm_tx: Option<&crossbeam_channel::Sender<PcmChunk>>,
+    track_index: usize,
+    pcm_accum: &mut Vec<u8>,
+    accum_start_pts: &mut Option<u64>,
+    packet_tx: &crossbeam_channel::Sender<AudioPacket>,
+    fallback_pts: u64,
+) {
+    if let Some(tx) = pcm_tx {
+        while pcm_accum.len() >= AAC_PCM_CHUNK_BYTES {
+            let ts = accum_start_pts.unwrap_or(fallback_pts);
+            let _ = tx.try_send(PcmChunk {
+                pts_100ns: ts,
+                data: pcm_accum[..AAC_PCM_CHUNK_BYTES].to_vec(),
+            });
+            pcm_accum.drain(..AAC_PCM_CHUNK_BYTES);
+            *accum_start_pts = Some(ts + 213_333);
+        }
+    } else {
+        flush_aac_chunks(encoder, track_index, pcm_accum, accum_start_pts, packet_tx);
     }
 }
 

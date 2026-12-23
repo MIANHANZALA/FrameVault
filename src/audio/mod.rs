@@ -257,17 +257,41 @@ impl AudioSession {
                             return;
                         };
                         while !sf.load(Ordering::Relaxed) {
-                            let Ok(sys) = sys_rx.recv_timeout(std::time::Duration::from_millis(20))
-                            else {
-                                continue;
-                            };
-                            let mic = mic_rx.try_recv().ok();
-                            let data = if let Some(mic) = mic {
-                                mix_pcm_i16(&sys.data, &mic.data, 1.0, 1.0)
-                            } else {
-                                sys.data
-                            };
-                            if let Ok(aus) = encoder.encode_pcm_i16(&data, sys.pts_100ns) {
+                            let (data, pts_100ns) =
+                                match sys_rx.recv_timeout(std::time::Duration::from_millis(20)) {
+                                    Ok(sys) => {
+                                        if mic_rx.len() > 2 {
+                                            while mic_rx.len() > 1 {
+                                                if mic_rx.try_recv().is_err() {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        let mic = mic_rx.try_recv().ok();
+                                        let data = if let Some(mic) = mic {
+                                            mix_pcm_i16(&sys.data, &mic.data, 1.0, 1.0)
+                                        } else {
+                                            sys.data
+                                        };
+                                        (data, sys.pts_100ns)
+                                    }
+                                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                                        if let Ok(mic) = mic_rx.try_recv() {
+                                            (mic.data, mic.pts_100ns)
+                                        } else {
+                                            continue;
+                                        }
+                                    }
+                                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                                        if let Ok(mic) = mic_rx.try_recv() {
+                                            (mic.data, mic.pts_100ns)
+                                        } else {
+                                            thread::sleep(std::time::Duration::from_millis(10));
+                                            continue;
+                                        }
+                                    }
+                                };
+                            if let Ok(aus) = encoder.encode_pcm_i16(&data, pts_100ns) {
                                 for (data, pts_100ns) in aus {
                                     let _ = packet_tx.try_send(AudioPacket {
                                         track_index: 0,
