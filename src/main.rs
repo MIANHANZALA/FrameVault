@@ -55,6 +55,40 @@ fn main() {
         return;
     }
 
+    if args.iter().any(|a| a == "--benchmark-60s") {
+        attach_parent_console();
+        init_console_tracing();
+        if let Err(e) = run_benchmark_60s() {
+            eprintln!("[FAIL] {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--soak-replay") {
+        attach_parent_console();
+        init_console_tracing();
+        let minutes = args.get(pos + 1).and_then(|s| s.parse().ok()).unwrap_or(30);
+        let bitrate = args
+            .get(pos + 2)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(100);
+        if let Err(e) = run_soak_replay(minutes, bitrate) {
+            eprintln!("[FAIL] {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if args.iter().any(|a| a == "--verify-recovery") {
+        attach_parent_console();
+        init_console_tracing();
+        if !run_verify_recovery() {
+            std::process::exit(1);
+        }
+        return;
+    }
+
     if args.iter().any(|a| a == "--benchmark") {
         attach_parent_console();
         init_console_tracing();
@@ -1001,4 +1035,402 @@ fn query_nvidia_util() -> Option<(f64, f64)> {
     let line = text.lines().next()?;
     let mut parts = line.split(',').map(|s| s.trim().parse::<f64>().ok());
     Some((parts.next()??, parts.next()??))
+}
+
+#[cfg(windows)]
+fn process_handle_count() -> u32 {
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+    let mut count = 0u32;
+    unsafe {
+        let _ = GetProcessHandleCount(GetCurrentProcess(), &mut count);
+    }
+    count
+}
+#[cfg(not(windows))]
+fn process_handle_count() -> u32 {
+    0
+}
+
+fn validation_sample(
+    sampler: &mut performance::ProcessSampler,
+    gpu: &performance::GpuMonitor,
+) -> (f64, f64, u32, String, String) {
+    let p = sampler.sample();
+    let g = gpu.snapshot();
+    (
+        p.working_set_mb,
+        p.cpu_percent,
+        process_handle_count(),
+        g.gpu_total_pct
+            .map(|v| format!("{v}%"))
+            .unwrap_or_else(|| "N/A".into()),
+        g.vram_used_mb
+            .map(|n| format!("{n:.0}"))
+            .unwrap_or_else(|| "N/A".into()),
+    )
+}
+
+fn validation_settings(dir: &std::path::Path) -> settings::AppSettings {
+    let mut c = settings::AppSettings::default();
+    c.recording.save_path = dir.to_string_lossy().into_owned();
+    c.recording.resolution = settings::ResolutionPreset::P1080;
+    c.recording.fps = settings::FpsPreset::F60;
+    c.recording.codec = settings::VideoCodec::Hevc;
+    c.recording.bitrate_mbps = 30;
+    c.recording.format = settings::ContainerFormat::Mp4;
+    c.recording.include_system_audio = true;
+    c.recording.include_microphone = true;
+    c.replay.resolution = settings::ResolutionPreset::P1080;
+    c.replay.fps = settings::FpsPreset::F60;
+    c.replay.codec = settings::VideoCodec::Hevc;
+    c.replay.bitrate_mbps = 30;
+    c.replay.include_system_audio = true;
+    c.replay.include_microphone = true;
+    c
+}
+
+fn run_benchmark_60s() -> Result<(), String> {
+    let dir = std::env::temp_dir().join(format!("framevault_benchmark_60s_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let _cleanup = TempDirCleanup(dir.clone());
+    let mut cfg = validation_settings(&dir);
+    let gpu =
+        performance::GpuMonitor::start(encoder::detect_capabilities().ok().map(|c| c.adapter_luid));
+    let mut sampler = performance::ProcessSampler::new();
+    println!("=== 60s IDLE ===");
+    let mut idle = Vec::new();
+    for _ in 0..=12 {
+        idle.push(validation_sample(&mut sampler, &gpu));
+        std::thread::sleep(Duration::from_secs(5));
+    }
+    for (label, i) in [("start", 0), ("mid", 6), ("end", 12)] {
+        let x = &idle[i];
+        println!(
+            "{label}: RAM={:.1}MB CPU={:.1}% handles={} GPU={} VRAM={}MB",
+            x.0, x.1, x.2, x.3, x.4
+        );
+    }
+    println!(
+        "peak RAM={:.1}MB",
+        idle.iter().map(|x| x.0).fold(0.0, f64::max)
+    );
+    println!("=== 60s MANUAL RECORDING ===");
+    let controls = audio::SharedAudioControls::from_settings(&cfg.audio);
+    let rec = recording::RecordingSession::start(&cfg, std::sync::Arc::clone(&controls))
+        .map_err(|e| e.to_string())?;
+    let before = validation_sample(&mut sampler, &gpu);
+    let mut peak = before.0;
+    for _ in 0..12 {
+        std::thread::sleep(Duration::from_secs(5));
+        let s = validation_sample(&mut sampler, &gpu);
+        peak = peak.max(s.0);
+        println!(
+            "sample RAM={:.1}MB CPU={:.1}% handles={} GPU={} VRAM={}MB",
+            s.0, s.1, s.2, s.3, s.4
+        );
+    }
+    let after = validation_sample(&mut sampler, &gpu);
+    let result = rec.stop().map_err(|e| e.to_string())?;
+    println!("record delta_ram={:.1}MB peak={:.1}MB delta_handles={} captured={} dropped={} effective_fps={:.2}",after.0-before.0,peak,after.2 as i64-before.2 as i64,result.captured_frames,result.dropped_frames,result.captured_frames as f64/60.0);
+    cfg.replay.duration_sec = 60;
+    cfg.replay.bitrate_mbps = 30;
+    println!("=== 60s INSTANT REPLAY ===");
+    let engine =
+        replay::ReplayEngine::start_in(&cfg, std::sync::Arc::clone(&controls), dir.clone())
+            .map_err(|e| e.to_string())?;
+    let before = validation_sample(&mut sampler, &gpu);
+    let mut peak = before.0;
+    for _ in 0..12 {
+        std::thread::sleep(Duration::from_secs(5));
+        let s = validation_sample(&mut sampler, &gpu);
+        peak = peak.max(s.0);
+        println!(
+            "sample RAM={:.1}MB CPU={:.1}% handles={} GPU={} VRAM={}MB",
+            s.0, s.1, s.2, s.3, s.4
+        );
+    }
+    let after = validation_sample(&mut sampler, &gpu);
+    println!("replay delta_ram={:.1}MB peak={:.1}MB delta_handles={} captured={} dropped={} buffered_sec={} buffer_disk={}MB",after.0-before.0,peak,after.2 as i64-before.2 as i64,engine.counters.captured_frames.load(std::sync::atomic::Ordering::Relaxed),engine.counters.dropped_frames.load(std::sync::atomic::Ordering::Relaxed),engine.buffered_seconds(),engine.buffer_disk_mb());
+    engine.stop();
+    println!("=== BENCHMARK 60S COMPLETE ===");
+    Ok(())
+}
+
+struct TempDirCleanup(std::path::PathBuf);
+impl Drop for TempDirCleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn run_soak_replay(minutes: u64, bitrate: u32) -> Result<(), String> {
+    if minutes == 0 || bitrate == 0 {
+        return Err("minutes and bitrate must be positive".into());
+    }
+    let dir = std::env::temp_dir().join(format!("framevault_soak_replay_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let _cleanup = TempDirCleanup(dir.clone());
+    let estimate = (bitrate as u128 * 1_000_000 / 8) * minutes as u128 * 60;
+    let free = storage::available_disk_space_mb(&dir) as u128 * 1024 * 1024;
+    println!(
+        "Free space: {free} bytes; estimated requirement (2.5x): {} bytes",
+        estimate * 5 / 2
+    );
+    if free < estimate * 5 / 2 {
+        return Err("insufficient disk space for requested soak".into());
+    }
+    let mut cfg = validation_settings(&dir);
+    cfg.replay.bitrate_mbps = bitrate;
+    cfg.replay.duration_sec = (minutes * 60).min(u32::MAX as u64) as u32;
+    let engine = replay::ReplayEngine::start_in(
+        &cfg,
+        audio::SharedAudioControls::from_settings(&cfg.audio),
+        dir.clone(),
+    )
+    .map_err(|e| e.to_string())?;
+    let gpu =
+        performance::GpuMonitor::start(encoder::detect_capabilities().ok().map(|c| c.adapter_luid));
+    let mut sampler = performance::ProcessSampler::new();
+    let total = minutes * 60;
+    let mut peak_ram = 0.0f64;
+    for sec in 0..=total {
+        if sec == 5 || sec % 60 == 0 {
+            let p = sampler.sample();
+            let g = gpu.snapshot();
+            let h = process_handle_count();
+            peak_ram = peak_ram.max(p.working_set_mb);
+            let gu = g
+                .gpu_total_pct
+                .map(|v| format!("{v}%"))
+                .unwrap_or_else(|| "N/A".into());
+            let enc = g
+                .encode_pct
+                .map(|v| format!("{v}%"))
+                .unwrap_or_else(|| "N/A".into());
+            let v_used = g
+                .vram_used_mb
+                .map(|n| format!("{n:.0}"))
+                .unwrap_or_else(|| "N/A".into());
+            let v_tot = g
+                .vram_total_mb
+                .map(|n| format!("{n:.0}"))
+                .unwrap_or_else(|| "N/A".into());
+            println!(
+                "[SOAK {:02}:{:02}] RAM={:.1}MB peak={peak_ram:.1}MB CPU={:.1}% GPU={gu} ENC={enc} VRAM={v_used}/{v_tot} MB handles={h} buf={}s disk={}MB captured={} dropped={}",
+                sec / 60,
+                sec % 60,
+                p.working_set_mb,
+                p.cpu_percent,
+                engine.buffered_seconds(),
+                engine.buffer_disk_mb(),
+                engine.counters.captured_frames.load(std::sync::atomic::Ordering::Relaxed),
+                engine.counters.dropped_frames.load(std::sync::atomic::Ordering::Relaxed)
+            );
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+        }
+        if sec < total {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let export_start = Instant::now();
+    let mut export_peak_ram = peak_ram;
+    engine
+        .save_replay_async(&dir, settings::ContainerFormat::Mp4, move |r| {
+            let _ = tx.send(r);
+        })
+        .map_err(|e| e.to_string())?;
+    let a = loop {
+        match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(res) => break res.map_err(|e| e.to_string())?,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let p = sampler.sample();
+                export_peak_ram = export_peak_ram.max(p.working_set_mb);
+                peak_ram = peak_ram.max(p.working_set_mb);
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    let a_export_sec = export_start.elapsed().as_secs_f64();
+    let a_meta = std::fs::metadata(&a.path).map_err(|e| e.to_string())?;
+    let a_len = a_meta.len();
+    let a_mtime = a_meta.modified().ok();
+    let va = storage::verify::verify_media_file(&a.path).map_err(|e| e.to_string())?;
+    let a_timing = analyze_mp4_timings(&a.path);
+    println!(
+        "Replay A: {} bytes export={a_export_sec:.2}s export_peak_ram={export_peak_ram:.1}MB verify={}x{} video_samples={} audio_samples={} timing={}",
+        a_len,
+        va.width,
+        va.height,
+        va.samples_read,
+        va.audio_samples_read,
+        a_timing
+            .as_ref()
+            .map(|t| format!(
+                "dur={:.2}s avg_fps={:.2} av_delta={:.1}ms",
+                t.video_dur_s, t.avg_fps, t.av_sync_ms
+            ))
+            .unwrap_or_else(|| "N/A".into())
+    );
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    std::thread::sleep(Duration::from_secs(15));
+    let (tx, rx) = std::sync::mpsc::channel();
+    engine
+        .save_replay_async(&dir, settings::ContainerFormat::Mp4, move |r| {
+            let _ = tx.send(r);
+        })
+        .map_err(|e| e.to_string())?;
+    let b = rx
+        .recv()
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    let vb = storage::verify::verify_media_file(&b.path).map_err(|e| e.to_string())?;
+    let timing = analyze_mp4_timings(&b.path).ok_or("Replay B timing inspection failed")?;
+    let unchanged = std::fs::metadata(&a.path).map_err(|e| e.to_string())?.len() == a_len
+        && std::fs::metadata(&a.path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            == a_mtime;
+    if !unchanged || vb.samples_read == 0 || timing.video_dur_s < 10.0 || timing.video_dur_s > 20.0
+    {
+        return Err(format!(
+            "Replay B / Replay A isolation check failed: duration {:.2}s unchanged={unchanged}",
+            timing.video_dur_s
+        ));
+    }
+    println!("Replay B: duration={:.2}s av_delta={:.1}ms verified={}x{} video_samples={} audio_samples={}",timing.video_dur_s,timing.av_sync_ms,vb.width,vb.height,vb.samples_read,vb.audio_samples_read);
+    engine.stop();
+    println!("=== SOAK REPLAY COMPLETE ===");
+    Ok(())
+}
+
+fn run_verify_recovery() -> bool {
+    let dir = std::env::temp_dir().join(format!("framevault_recovery_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let _cleanup = TempDirCleanup(dir.clone());
+    let mut ok = true;
+    macro_rules! check {
+        ($name:expr,$expr:expr) => {{
+            let pass = $expr;
+            println!("[{}] {}", if pass { "PASS" } else { "FAIL" }, $name);
+            ok &= pass;
+        }};
+    }
+    check!(
+        "simulated disk full",
+        storage::ensure_disk_space(&dir, u64::MAX / 2).is_err()
+    );
+    let blocker = dir.join("blocker_file");
+    let _ = std::fs::write(&blocker, b"not a directory");
+    check!(
+        "failed replay export preflight",
+        replay::preflight_output_dir(&blocker).is_err()
+    );
+    let mut v1 = settings::AppSettings::default();
+    let p = dir.join("settings.json");
+    v1.general.screenshot_path = "v1-only".into();
+    let mut v2 = v1.clone();
+    v2.general.screenshot_path = "v2".into();
+    check!("settings v1 save", v1.save_to(&p).is_ok());
+    check!("settings v2 save", v2.save_to(&p).is_ok());
+    let bak = p.with_extension("bak");
+    check!(
+        "settings backup contains v1",
+        settings::AppSettings::load_from(&bak)
+            .map(|s| s.general.screenshot_path == "v1-only")
+            .unwrap_or(false)
+    );
+    let _ = std::fs::write(&p, "{");
+    check!(
+        "truncated settings recover v1",
+        settings::AppSettings::load_from(&p)
+            .map(|s| s.general.screenshot_path == "v1-only")
+            .unwrap_or(false)
+    );
+    check!(
+        "directory settings save fails",
+        settings::AppSettings::default().save_to(&dir).is_err()
+    );
+    let unrelated = dir.join("unrelated.mp4");
+    let _ = std::fs::write(&unrelated, b"keep");
+    check!(
+        "unowned capture protected",
+        storage::recent::recycle_capture(&unrelated, &[dir.clone()]).is_err()
+            && std::fs::read(&unrelated).ok().as_deref() == Some(&b"keep"[..])
+    );
+    // Invalid display makes startup fail before activation and avoids interacting with user paths.
+    let mut cfg = validation_settings(&dir);
+    cfg.selected_display = "FrameVault invalid display".into();
+    check!(
+        "invalid display recording fails before active",
+        recording::RecordingSession::start(
+            &cfg,
+            audio::SharedAudioControls::from_settings(&cfg.audio)
+        )
+        .is_err()
+    );
+    // Live Pause/Resume A/V Sync check (3s rec -> 3s pause -> 3s rec -> 2s pause -> 3s rec ≈ 9s output).
+    let mut pr_cfg = validation_settings(&dir);
+    pr_cfg.recording.codec = settings::VideoCodec::H264;
+    pr_cfg.recording.bitrate_mbps = 8;
+    pr_cfg.recording.format = settings::ContainerFormat::Mp4;
+    let pr_controls = audio::SharedAudioControls::from_settings(&pr_cfg.audio);
+    match recording::RecordingSession::start(&pr_cfg, pr_controls) {
+        Ok(session) => {
+            std::thread::sleep(Duration::from_secs(3));
+            session.set_paused(true);
+            std::thread::sleep(Duration::from_secs(3));
+            session.set_paused(false);
+            std::thread::sleep(Duration::from_secs(3));
+            session.set_paused(true);
+            std::thread::sleep(Duration::from_secs(2));
+            session.set_paused(false);
+            std::thread::sleep(Duration::from_secs(3));
+            match session.stop() {
+                Ok(res) => {
+                    let v = storage::verify::verify_media_file(&res.path);
+                    let t = analyze_mp4_timings(&res.path);
+                    let detail = match (&v, &t) {
+                        (Ok(vr), Some(tr)) => format!(
+                            "dur={:.2}s av_delta={:.1}ms video={} audio={} {}x{} captured={} dropped={}",
+                            tr.video_dur_s,
+                            tr.av_sync_ms,
+                            vr.samples_read,
+                            vr.audio_samples_read,
+                            vr.width,
+                            vr.height,
+                            res.captured_frames,
+                            res.dropped_frames
+                        ),
+                        _ => format!("verify={v:?} timing_ok={}", t.is_some()),
+                    };
+                    let pass = match (&v, &t) {
+                        (Ok(vr), Some(tr)) => {
+                            vr.samples_read > 0
+                                && tr.video_dur_s >= 6.5
+                                && tr.video_dur_s <= 12.0
+                                && tr.av_sync_ms.abs() < 500.0
+                        }
+                        _ => false,
+                    };
+                    println!(
+                        "[{}] live pause/resume A/V sync ({detail})",
+                        if pass { "PASS" } else { "FAIL" }
+                    );
+                    ok &= pass;
+                }
+                Err(e) => {
+                    println!("[FAIL] live pause/resume stop failed: {e}");
+                    ok = false;
+                }
+            }
+        }
+        Err(e) => {
+            println!("[FAIL] live pause/resume start failed: {e}");
+            ok = false;
+        }
+    }
+    ok
 }

@@ -59,3 +59,16 @@ No memory or dropped-frame regression was introduced.
 - **Display resolution change (#11):** Rather than attempting an unsafe mid-stream MP4 `avcC`/`hvcC` dimension change, FrameVault detects changed capture dimensions after `cap.recover()` and safely stops/finalizes the active recording/replay with a warning so the user can restart cleanly without corruption.
 - **Clippy warnings:** Existing non-fatal dead-code / style warnings remain; zero errors across all targets.
 - **Manual desktop UI checks:** Multi-instance tray restoration (#9) and interactive Recycle Bin dialog (#6) were verified at compile and code-review level; interactive GUI walkthroughs on multi-DPI setups remain recommended.
+
+
+---
+
+## Final Production Validation Addendum (2026-12-24, post-`3df38e9`)
+
+All remaining validation items from the initial `v1.0.1` pass were executed on the RTX 4070 Laptop GPU + Intel UHD Optimus machine:
+
+1. **Real 30-minute 100 Mbps HEVC Instant Replay soak (`--soak-replay 30 100`):** **PASS** — exit `0`, continuous 60 Hz motion, `235.8 MB` peak capture RAM, `238.0 MB` peak export RAM (`+2.8 MB` for `718.8 MB` / `359` segments in `3.16s`), handles `543→540`, `59.45 avg FPS` (`0.61%` drop), Replay A (`1795.15s`, `av_delta=626.9ms`) & Replay B (`14.16s`, `av_delta=48.5ms`) isolated and playable.
+2. **60s stability benchmarks (`--benchmark-60s`):** **PASS** — zero RAM, VRAM, or handle leaks across Idle (`45.1 MB`, `0.0%` CPU), Recording (`231.9→232.5 MB`, `0.3–0.8%` CPU), and Replay (`279.8` warmup → `260.9→261.4 MB`, `0.5–0.9%` CPU).
+3. **Failure recovery (`--verify-recovery`):** **PASS** for disk-full, real-blocker export preflight, atomic settings backup/recovery, unowned file protection, and live pause/resume A/V sync (`9.00s`, `av_delta=34.4ms`).
+4. **Tray restoration & single instance (#9):** **PASS** — `WM_CLOSE` → tray (`Visible=False`, 1 proc), 2nd-instance launch → `WM_FRAMEVAULT_RESTORE` (`Visible=True`, `1165×742`, 1 proc), `WM_FRAMEVAULT_EXIT` → clean exit.
+5. **Minor residual observation:** Over a full 30-minute continuous replay (`1795.15s`), audio/video duration delta measured `626.9ms` (`0.035%`). Acceptable for `v1.0.1` release; worth tracking if tightening long-duration clock drift further in `v1.0.2`.

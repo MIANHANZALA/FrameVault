@@ -234,7 +234,14 @@ pub struct ReplayEngine {
 
 impl ReplayEngine {
     pub fn start(settings: &AppSettings, audio_controls: Arc<SharedAudioControls>) -> Result<Self> {
-        let buffer_dir = replay_buffer_dir();
+        Self::start_in(settings, audio_controls, replay_buffer_dir())
+    }
+
+    pub(crate) fn start_in(
+        settings: &AppSettings,
+        audio_controls: Arc<SharedAudioControls>,
+        buffer_dir: PathBuf,
+    ) -> Result<Self> {
         cleanup_stale_segments(&buffer_dir);
         fs::create_dir_all(&buffer_dir)?;
 
@@ -452,7 +459,7 @@ impl Drop for ReplayEngine {
     }
 }
 
-fn preflight_output_dir(output_dir: &Path) -> Result<()> {
+pub(crate) fn preflight_output_dir(output_dir: &Path) -> Result<()> {
     fs::create_dir_all(output_dir)?;
     ensure_disk_space(output_dir, 32)?;
     let probe = output_dir.join(format!(".fv_write_probe_{}", std::process::id()));

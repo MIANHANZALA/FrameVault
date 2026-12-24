@@ -133,3 +133,19 @@ See [BUG_AUDIT_REPORT.md](BUG_AUDIT_REPORT.md) for the complete 15-finding audit
 
 - **Automated tests:** `cargo fmt --check`, `cargo clippy --all-targets`, `cargo test --all-targets` (`61 passed, 0 failed`: 58 application tests + 3 setup tests), and both release builds (`framevault.exe`, `framevault-setup.exe --features embed-exe`) passed.
 - **Hardware self-test (`v1.0.1`):** RTX 4070 Laptop GPU + Intel UHD Optimus (`2560×1600 @ 240 Hz`) — Screenshot PNG (`1,657,914 B`), MP4/H.264 @ 4 Mbps (`120` frames, `0` dropped, MF decoded `1920×1080` `video=5`/`audio=5`), MKV/HEVC @ 8 Mbps (`120` frames, `0` dropped), MP4/AV1 @ 6 Mbps, Replay A/B/C hard generation boundaries (`gen 1->2->3`, distinct & A unchanged), Replay D async MKV finalization (`6.02s`), and DPI-aware toast geometry (`510×114` inside `0,0..2560,1528` @ 144 DPI) all passed.
+
+
+---
+
+## v1.0.1 Final Production Validation (2026-12-24)
+
+- **Real 30-Minute 100 Mbps HEVC Instant Replay Soak (`--soak-replay 30 100`):** **PASS** (exit `0`). Uninterrupted with continuous animated motion. Peak RAM `235.8 MB` (`238.0 MB` during export), handles `543→540`, `107,239` frames (`662` dropped, `59.45 FPS`). Replay A (`gen 1→2`, `359` segments, `718.8 MB`, exported in `3.16s`, `1795.15s`, `av_delta=626.9ms`) and Replay B (`gen 2→3`, `4` segments, `14.16s`, `av_delta=48.5ms`) both passed Media Foundation verification with Replay A untouched.
+- **60-Second Benchmarks (`--benchmark-60s`):** **PASS** (exit `0`). Flat RAM, VRAM, and handle counts across Idle, Recording, and Instant Replay.
+- **Failure Recovery (`--verify-recovery`):**
+  - `[PASS]` Simulated disk full (`ensure_disk_space`)
+  - `[PASS]` Failed replay export preflight (real colliding file blocker)
+  - `[PASS]` Atomic settings v1 → v2 save, `.bak` contains v1, truncated JSON recovers v1, directory target save fails cleanly
+  - `[PASS]` Unowned capture protected from `recycle_capture`
+  - `[PASS]` Live pause/resume A/V sync (`3s rec → 3s pause → 3s rec → 2s pause → 3s rec`): **`dur=9.00s`**, **`av_delta=34.4ms`**, `video=5`, `audio=5`, `1920×1080`
+  - `[INFO]` Unknown `selected_display` fell back to primary `\\.\DISPLAY1` (intentional unplug resilience) rather than returning an error.
+- **Tray Restoration & Single-Instance GUI Check:** **PASS**. Normal launch visible (`FrameVaultMainWindow`, `Visible=True`), `WM_CLOSE` hid to tray (`Visible=False`, `Procs=1`), second-instance launch restored via `WM_FRAMEVAULT_RESTORE` (`Visible=True`, `Client=1165×742`, `Procs=1`), `WM_FRAMEVAULT_EXIT` shut down gracefully (`exited=True`). Start Menu and Desktop shortcuts both verified pointing to `%LOCALAPPDATA%\Programs\FrameVault\FrameVault.exe`.

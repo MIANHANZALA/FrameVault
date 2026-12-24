@@ -133,3 +133,31 @@ Measured on the same RTX 4070 Laptop GPU + Intel UHD Optimus system (`1080p60 HE
 | **Instant Replay (5s)** | Working Set RAM | `280.34 MB` | `281.25 MB` | `+0.91 MB` |
 | **Instant Replay (5s)** | Process CPU | `0.65%` | `1.01%` | `+0.36%` |
 | **Instant Replay (5s)** | Captured / Dropped | `302 / 0` | `313 / 0` | `+11 frames`, `0` dropped |
+
+
+---
+
+## v1.0.1 Final Production Validation (2026-12-24)
+
+### 60-Second Stability Benchmarks (`framevault.exe --benchmark-60s`, 1080p60 HEVC, 30 Mbps)
+
+| Mode | RAM (Start → End / Peak) | CPU | OS Handles (Start → End) | VRAM | Frames (Dropped) |
+|---|---|---|---|---|---|
+| **60s Idle** | `20.8 → 45.1 MB` (`peak 46.0 MB`) | `0.0%` | `282 → 291` | `667–743 MB` | — |
+| **60s Manual Recording** | `231.9 → 232.5 MB` (`+0.6 MB`) | `0.3%–0.8%` | `541 → 537` | `825 MB` flat | `3530` (`65`, `58.83 FPS`) |
+| **60s Instant Replay** | `279.8` warmup → `260.9 → 261.4 MB` (`+0.5 MB`) | `0.5%–0.9%` | `541 → 539` | `825 MB` flat | `3597` (`4`, `55s` buf, `20 MB` disk) |
+
+**Performance audit finding:** Both Recording and Replay allocate a fixed 3-buffer `1920×1080×4` CPU readback pool (`23.73 MiB` total). The earlier 5s Instant Replay reading (`281 MB`) was a warmup spike that settles to `261 MB` steady-state with zero RAM, VRAM, or handle growth over 60 seconds and 30 minutes.
+
+### Real Uninterrupted 30-Minute 100 Mbps HEVC Instant Replay Soak (`--soak-replay 30 100`)
+
+Executed with a live 60 Hz animated WinForms motion window on `\\.\DISPLAY1` (`Intel UHD Graphics` → `RTX 4070 Laptop GPU` Optimus):
+
+- **Free Disk Space:** `205.0 GB` available vs `52.4 GB` required (`2.5×` estimate)
+- **RAM:** `233.4 MB` (`00:05`) → `235.2 MB` (`30:00`), `peak 235.8 MB`, **`export_peak_ram 238.0 MB`** (`+2.8 MB` overhead during full 30-min streaming export)
+- **CPU:** `0.4%–0.8%` steady
+- **OS Handles:** `543` (`00:05`) → `540` (`30:00`) — zero leak
+- **VRAM:** `825 MB` (`00:05`) → `727 MB` (`30:00`) — zero leak
+- **Frames:** `107,239 captured`, `662 dropped` (`0.61%`), `avg_fps 59.45`
+- **Replay A (Full 30m Export, `gen 1→2`):** `359` segments, `718,789,235 bytes` (`685.5 MB`), exported in **`3.16s`**, `dur=1795.15s`, `av_delta=626.9ms`, Media Foundation verified (`1920×1088` coded, `video=5`, `audio=5`)
+- **Replay B (15s later, `gen 2→3`):** `4` segments, **`dur=14.16s`**, `av_delta=48.5ms`, Replay A file size & mtime unchanged, Media Foundation verified (`1920×1088` coded, `video=5`, `audio=5`)
