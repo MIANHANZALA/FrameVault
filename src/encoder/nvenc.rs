@@ -136,6 +136,9 @@ impl NvencEncoder {
             encode_cfg.version = profile.config_ver;
             encode_cfg.gopLength = gop_frames;
             encode_cfg.frameIntervalP = 1; // Low latency, no B-frames => DTS == PTS
+                                           // Preset tuning may carry quality-target or QP-bound flags. Start with a clean
+                                           // RC block so CBR cannot inherit constraints from the preset configuration.
+            encode_cfg.rcParams = NV_ENC_RC_PARAMS::default();
             encode_cfg.rcParams.version = profile.rc_params_ver;
             encode_cfg.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
             let bps = config.bitrate_mbps.saturating_mul(1_000_000);
@@ -143,6 +146,15 @@ impl NvencEncoder {
             encode_cfg.rcParams.maxBitRate = bps;
             encode_cfg.rcParams.vbvBufferSize = bps;
             encode_cfg.rcParams.vbvInitialDelay = bps / 2;
+            tracing::info!(
+                rc_mode = "CBR",
+                avg_bps = bps,
+                max_bps = encode_cfg.rcParams.maxBitRate,
+                vbv_bps = encode_cfg.rcParams.vbvBufferSize,
+                tuning = ?tuning,
+                preset = %config.preset.label(),
+                "Initializing NVENC rate control"
+            );
 
             // Initialize encoder
             let mut init_params = NV_ENC_INITIALIZE_PARAMS {

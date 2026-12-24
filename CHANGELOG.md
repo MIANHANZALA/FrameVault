@@ -19,6 +19,8 @@ All notable changes to FrameVault are documented in this file.
 - **Unified custom replay settings application (#13):** Added `EffectiveReplayConfig` and `apply_replay_settings_if_changed` with rollback across Apply, Enter, focus-loss, preset, codec, bitrate, duration, and audio controls.
 - **Atomic settings persistence & backup recovery (#14):** Saved settings via `.tmp` + `sync_all()` + `.bak` snapshot + atomic replace; automatically recovered from `.bak` on corrupted/truncated JSON.
 - **Complete, verified uninstall (#15):** Added graceful `WM_FRAMEVAULT_EXIT` shutdown before install/upgrade/uninstall; cleaned Start Menu & standard/OneDrive Desktop shortcuts, `Run` & `Uninstall` registry entries, setup binary (delay-on-reboot if self), and empty install dir while preserving user settings and recordings.
+- **30-minute MP4 A/V sync fix:** Switched `Mp4Muxer` video and audio sample duration calculation to cumulative rounded monotonic ticks (`stts` totals match exactly), cutting 30-minute A/V delta from `626.9 ms` to `42.8 ms` (`≤ 50 ms`).
+- **NVENC CBR rate-control fix:** Zero-initialized `NV_ENC_RC_PARAMS` before applying user CBR bitrate/VBV settings, added `NV_ENC_RC_PARAMS` C-layout regression test and init logging, and verified `94.82 Mbps` actual on a 30-minute high-entropy `100 Mbps` HEVC soak (`21.28 GB` export at `241.3 MB` peak RAM).
 
 ## [1.0.0] — 2026-12-20
 

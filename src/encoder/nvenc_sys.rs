@@ -368,6 +368,24 @@ impl Default for NV_ENC_RC_PARAMS {
     }
 }
 
+#[cfg(test)]
+mod rc_layout_tests {
+    use super::NV_ENC_RC_PARAMS;
+    use std::mem::{align_of, offset_of, size_of};
+
+    #[test]
+    fn rc_params_matches_nvenc_13_1_c_layout() {
+        assert_eq!(align_of::<NV_ENC_RC_PARAMS>(), 4);
+        assert_eq!(size_of::<NV_ENC_RC_PARAMS>(), 132);
+        assert_eq!(offset_of!(NV_ENC_RC_PARAMS, constQP), 8);
+        assert_eq!(offset_of!(NV_ENC_RC_PARAMS, averageBitRate), 20);
+        assert_eq!(offset_of!(NV_ENC_RC_PARAMS, bitflags), 36);
+        assert_eq!(offset_of!(NV_ENC_RC_PARAMS, targetQuality), 92);
+        assert_eq!(offset_of!(NV_ENC_RC_PARAMS, qpMapMode2), 100);
+        assert_eq!(offset_of!(NV_ENC_RC_PARAMS, reserved), 116);
+    }
+}
+
 #[repr(C)]
 pub struct NV_ENC_CONFIG_H264 {
     pub bitflags: u32,

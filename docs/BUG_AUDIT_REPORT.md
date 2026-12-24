@@ -72,3 +72,13 @@ All remaining validation items from the initial `v1.0.1` pass were executed on t
 3. **Failure recovery (`--verify-recovery`):** **PASS** for disk-full, real-blocker export preflight, atomic settings backup/recovery, unowned file protection, and live pause/resume A/V sync (`9.00s`, `av_delta=34.4ms`).
 4. **Tray restoration & single instance (#9):** **PASS** — `WM_CLOSE` → tray (`Visible=False`, 1 proc), 2nd-instance launch → `WM_FRAMEVAULT_RESTORE` (`Visible=True`, `1165×742`, 1 proc), `WM_FRAMEVAULT_EXIT` → clean exit.
 5. **Minor residual observation:** Over a full 30-minute continuous replay (`1795.15s`), audio/video duration delta measured `626.9ms` (`0.035%`). Acceptable for `v1.0.1` release; worth tracking if tightening long-duration clock drift further in `v1.0.2`.
+
+
+---
+
+## Final A/V Sync & Bitrate Root-Cause Fixes (2026-12-24, post-`2b33d7c`)
+
+- **Fixed `626.9 ms` → `42.8 ms` 30-min A/V sync (`src/storage/mp4.rs`):** Cumulative rounded monotonic tick accounting eliminates per-frame floor truncation drift in `stts` (`thirty_minute_video_audio_timeline_stays_in_sync`).
+- **Fixed NVENC CBR `rcParams` zero-initialization (`src/encoder/nvenc.rs`, `src/encoder/nvenc_sys.rs`):** Prevents preset RC flags/quality settings from overriding user-selected CBR bitrate; verified `94.82 Mbps` measured at `100 Mbps` target over a full 30-minute high-entropy soak (`21.28 GB` exported at `241.3 MB` peak RAM).
+- **Added UI state regression tests (`src/ui/mod.rs`):** Recycle Bin `IDYES` gate, custom validator rejection without mutating settings, and `EffectiveReplayConfig` equality check.
+- **Remaining limitation:** Interactive synthetic mouse-click/keyboard-focus events on the live Direct2D canvas (Recycle Bin dialog Cancel button click & focus-loss edit commit) are verified at code/unit level rather than via automated GUI click injection.

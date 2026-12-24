@@ -21,7 +21,8 @@ struct SampleEntry {
 struct AudioTrackState {
     config: AudioTrackConfig,
     samples: Vec<SampleEntry>,
-    last_pts_100ns: Option<u64>,
+    first_pts_100ns: Option<u64>,
+    emitted_ticks: u64,
     total_duration: u64,
 }
 
@@ -33,7 +34,8 @@ pub struct Mp4Muxer {
     mdat_data_start: u64,
     bytes_written: u64,
     video_samples: Vec<SampleEntry>,
-    last_video_pts_100ns: Option<u64>,
+    first_video_pts_100ns: Option<u64>,
+    emitted_video_ticks: u64,
     total_video_duration: u64,
     audio_tracks: Vec<AudioTrackState>,
     default_video_sample_dur: u32,
@@ -65,7 +67,8 @@ impl Mp4Muxer {
             .map(|cfg| AudioTrackState {
                 config: cfg,
                 samples: Vec::with_capacity(4096),
-                last_pts_100ns: None,
+                first_pts_100ns: None,
+                emitted_ticks: 0,
                 total_duration: 0,
             })
             .collect();
@@ -79,7 +82,8 @@ impl Mp4Muxer {
             mdat_data_start,
             bytes_written: mdat_data_start,
             video_samples: Vec::with_capacity(4096),
-            last_video_pts_100ns: None,
+            first_video_pts_100ns: None,
+            emitted_video_ticks: 0,
             total_video_duration: 0,
             audio_tracks,
             default_video_sample_dur,
@@ -112,6 +116,16 @@ impl Mp4Muxer {
                     track.total_duration += 1024;
                 }
             }
+        }
+
+        // Keep the movie headers and stts tables based on the same exact sums.
+        self.total_video_duration = self
+            .video_samples
+            .iter()
+            .map(|s| u64::from(s.duration))
+            .sum();
+        for track in &mut self.audio_tracks {
+            track.total_duration = track.samples.iter().map(|s| u64::from(s.duration)).sum();
         }
 
         let moov = self.build_moov();
@@ -253,17 +267,24 @@ impl ContainerMuxer for Mp4Muxer {
             return Ok(());
         }
 
-        // Compute previous sample duration from delta PTS.
-        if let Some(prev_pts) = self.last_video_pts_100ns {
-            let delta_100ns = packet.pts_100ns.saturating_sub(prev_pts);
-            let dur = ((delta_100ns as u128 * u128::from(VIDEO_TIMESCALE)) / 10_000_000)
-                .clamp(1, u128::from(VIDEO_TIMESCALE * 10)) as u32;
+        // Quantize cumulative time so sub-tick rounding cannot accumulate per frame.
+        if let Some(origin) = self.first_video_pts_100ns {
+            let target_ticks = ((packet.pts_100ns.saturating_sub(origin) as u128
+                * u128::from(VIDEO_TIMESCALE)
+                + 5_000_000)
+                / 10_000_000) as u64;
+            let dur = target_ticks
+                .saturating_sub(self.emitted_video_ticks)
+                .max(1)
+                .min(u64::from(VIDEO_TIMESCALE * 10)) as u32;
             if let Some(prev) = self.video_samples.last_mut() {
                 prev.duration = dur;
                 self.total_video_duration += u64::from(dur);
+                self.emitted_video_ticks += u64::from(dur);
             }
+        } else {
+            self.first_video_pts_100ns = Some(packet.pts_100ns);
         }
-        self.last_video_pts_100ns = Some(packet.pts_100ns);
 
         let (offset, size) = self.write_sample_bytes(&payload)?;
         self.video_samples.push(SampleEntry {
@@ -287,16 +308,23 @@ impl ContainerMuxer for Mp4Muxer {
         }
         let (offset, size) = self.write_sample_bytes(&packet.data)?;
         let track = &mut self.audio_tracks[packet.track_index];
-        if let Some(prev_pts) = track.last_pts_100ns {
-            let delta_100ns = packet.pts_100ns.saturating_sub(prev_pts);
-            let dur = ((delta_100ns as u128 * u128::from(track.config.sample_rate)) / 10_000_000)
-                .clamp(256, 8192) as u32;
+        if let Some(origin) = track.first_pts_100ns {
+            let target_ticks = ((packet.pts_100ns.saturating_sub(origin) as u128
+                * u128::from(track.config.sample_rate)
+                + 5_000_000)
+                / 10_000_000) as u64;
+            let dur = target_ticks
+                .saturating_sub(track.emitted_ticks)
+                .max(1)
+                .min(8192) as u32;
             if let Some(prev) = track.samples.last_mut() {
                 prev.duration = dur;
                 track.total_duration += u64::from(dur);
+                track.emitted_ticks += u64::from(dur);
             }
+        } else {
+            track.first_pts_100ns = Some(packet.pts_100ns);
         }
-        track.last_pts_100ns = Some(packet.pts_100ns);
         track.samples.push(SampleEntry {
             offset,
             size,
@@ -607,13 +635,15 @@ mod tests {
         let primary = AudioTrackState {
             config: config("System Audio"),
             samples: Vec::new(),
-            last_pts_100ns: None,
+            first_pts_100ns: None,
+            emitted_ticks: 0,
             total_duration: 0,
         };
         let secondary = AudioTrackState {
             config: config("Microphone"),
             samples: Vec::new(),
-            last_pts_100ns: None,
+            first_pts_100ns: None,
+            emitted_ticks: 0,
             total_duration: 0,
         };
 
@@ -732,6 +762,62 @@ mod tests {
         assert_eq!(&raw[colr + 4..colr + 8], b"nclx");
         assert_eq!(&raw[colr + 8..colr + 14], &[0, 1, 0, 1, 0, 1]);
         assert_eq!(raw[colr + 14], 0); // limited-range flag
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thirty_minute_video_audio_timeline_stays_in_sync() {
+        let dir = std::env::temp_dir().join(format!("framevault_mp4_drift_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("timeline.mp4");
+        let mut muxer = Mp4Muxer::create(
+            &path,
+            MuxConfig {
+                format: ContainerFormat::Mp4,
+                codec: VideoCodec::Av1,
+                width: 16,
+                height: 16,
+                fps_num: 60,
+                fps_den: 1,
+                video_codec_config: vec![0x81, 0, 0, 0],
+                audio_tracks: vec![AudioTrackConfig {
+                    sample_rate: 48_000,
+                    channels: 2,
+                    audio_specific_config: vec![0x11, 0x90],
+                    name: "System".into(),
+                }],
+            },
+        )
+        .unwrap();
+        for i in 0..108_000u64 {
+            muxer
+                .write_video(&VideoPacket {
+                    data: vec![0, 0, 0, 1],
+                    pts_100ns: i * 10_000_000 / 60,
+                    dts_100ns: i * 10_000_000 / 60,
+                    is_keyframe: i == 0,
+                })
+                .unwrap();
+        }
+        for i in 0..84_375u64 {
+            muxer
+                .write_audio(&AudioPacket {
+                    track_index: 0,
+                    data: vec![0; 4],
+                    pts_100ns: i * 1024 * 10_000_000 / 48_000,
+                })
+                .unwrap();
+        }
+        let video_ticks = muxer.total_video_duration + u64::from(muxer.default_video_sample_dur);
+        let audio_ticks = muxer.audio_tracks[0].total_duration + 1024;
+        let video_dur_s = video_ticks as f64 / f64::from(VIDEO_TIMESCALE);
+        let audio_dur_s = audio_ticks as f64 / 48_000.0;
+        assert!(
+            (video_dur_s - audio_dur_s).abs() * 1000.0 <= 5.0,
+            "video={video_dur_s:.6}s audio={audio_dur_s:.6}s"
+        );
+        Box::new(muxer).finalize().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

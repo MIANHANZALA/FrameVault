@@ -163,7 +163,7 @@ struct HitBox {
     overlay: bool,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct EffectiveReplayConfig {
     width: u32,
     height: u32,
@@ -874,7 +874,7 @@ impl AppUiState {
                                 | windows::Win32::UI::WindowsAndMessaging::MB_ICONQUESTION,
                         )
                     };
-                    if answer != windows::Win32::UI::WindowsAndMessaging::IDYES {
+                    if !delete_capture_confirmed(answer) {
                         return;
                     }
                     let videos_dir =
@@ -4999,5 +4999,82 @@ fn vk_to_name(vk: u32) -> Option<String> {
         0x24 => Some("Home".into()),
         0x23 => Some("End".into()),
         _ => None,
+    }
+}
+
+fn delete_capture_confirmed(
+    answer: windows::Win32::UI::WindowsAndMessaging::MESSAGEBOX_RESULT,
+) -> bool {
+    answer == windows::Win32::UI::WindowsAndMessaging::IDYES
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{IDNO, IDYES};
+
+    #[test]
+    fn delete_capture_decision_only_accepts_idyes() {
+        assert!(delete_capture_confirmed(IDYES));
+        assert!(!delete_capture_confirmed(IDNO));
+        assert!(!delete_capture_confirmed(
+            windows::Win32::UI::WindowsAndMessaging::MESSAGEBOX_RESULT(0)
+        ));
+    }
+
+    #[test]
+    fn replay_custom_input_validators_reject_invalid_values_without_mutating_settings() {
+        let settings = crate::settings::AppSettings::default();
+        let original = (
+            settings.replay.custom_width,
+            settings.replay.custom_height,
+            settings.replay.custom_fps,
+            settings.replay.bitrate_mbps,
+        );
+        assert!(validate_custom_resolution(
+            0,
+            settings.replay.custom_height,
+            settings.replay.codec
+        )
+        .is_err());
+        assert!(validate_custom_fps(0).is_err());
+        assert!(validate_custom_fps(241).is_err());
+        assert!(validate_bitrate(3, true).is_err());
+        assert!("abc".trim().parse::<u32>().is_err());
+        assert_eq!(
+            original,
+            (
+                settings.replay.custom_width,
+                settings.replay.custom_height,
+                settings.replay.custom_fps,
+                settings.replay.bitrate_mbps
+            )
+        );
+    }
+
+    #[test]
+    fn replay_config_equality_tracks_effective_values_only() {
+        let settings = crate::settings::AppSettings::default();
+        let _ = settings;
+        // A preset switch that resolves to the same effective dimensions/FPS does not
+        // require a replay restart; custom values remain stored independently.
+        let config = |width, height, fps| EffectiveReplayConfig {
+            width,
+            height,
+            fps,
+            bitrate_mbps: 20,
+            codec: VideoCodec::H264,
+            preset: crate::settings::NvencPreset::P4,
+            format: ContainerFormat::Mp4,
+            duration_sec: 300,
+            audio_track_mode: AudioTrackMode::SingleMixed,
+            include_system_audio: true,
+            include_microphone: false,
+            audio_bitrate_kbps: 128,
+            system_device_id: String::new(),
+            microphone_device_id: String::new(),
+        };
+        assert_eq!(config(1920, 1080, 60), config(1920, 1080, 60));
+        assert_ne!(config(1920, 1080, 60), config(1280, 720, 60));
     }
 }

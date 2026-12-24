@@ -161,3 +161,27 @@ Executed with a live 60 Hz animated WinForms motion window on `\\.\DISPLAY1` (`I
 - **Frames:** `107,239 captured`, `662 dropped` (`0.61%`), `avg_fps 59.45`
 - **Replay A (Full 30m Export, `gen 1→2`):** `359` segments, `718,789,235 bytes` (`685.5 MB`), exported in **`3.16s`**, `dur=1795.15s`, `av_delta=626.9ms`, Media Foundation verified (`1920×1088` coded, `video=5`, `audio=5`)
 - **Replay B (15s later, `gen 2→3`):** `4` segments, **`dur=14.16s`**, `av_delta=48.5ms`, Replay A file size & mtime unchanged, Media Foundation verified (`1920×1088` coded, `video=5`, `audio=5`)
+
+
+---
+
+## Final A/V Sync & Bitrate Validation (`v1.0.1`, 2026-12-24, post-`2b33d7c`)
+
+### Root Causes Found & Fixed
+1. **626.9 ms 30-min A/V drift (`src/storage/mp4.rs`):** `Mp4Muxer::write_video()` and `write_audio()` individually floor-truncated each delta `delta_100ns * timescale / 10_000_000`, losing ~0.5 tick/frame (~600 ms real `stts` playback drift over 30 min). Fixed by tracking `first_pts_100ns` and `emitted_ticks` per track with cumulative rounded monotonic ticks; final samples receive nominal durations and track totals match `stts` exactly.
+   - Regression test: `thirty_minute_video_audio_timeline_stays_in_sync` (`108,000` video @ 60 FPS + `84,375` AAC @ 48 kHz / 1024 samples, `<= 5.0 ms` delta).
+2. **NVENC CBR `rcParams` inheritance (`src/encoder/nvenc.rs`, `src/encoder/nvenc_sys.rs`):** Switching from preset config to `NV_ENC_PARAMS_RC_CBR` could inherit leftover preset RC flags/quality settings. Zeroed `rcParams` before applying CBR `averageBitRate`, `maxBitRate`, `vbvBufferSize`, and `vbvInitialDelay`; added `info!` rate-control logging and a C-layout regression test for `NV_ENC_RC_PARAMS`.
+
+### Before / After Measurements (RTX 4070 Laptop GPU + Intel UHD Optimus, 1080p60 HEVC)
+
+| Metric | Before (`2b33d7c`) | After (this release) |
+|---|---|---|
+| **30-min A/V Sync (`av_sync_ms`)** | `626.9 ms` (`0.035%`) | **`42.8 ms`** (`1795.73s` v / `1795.69s` a, **-93.2%**) |
+| **Bitrate — 20 Mbps CBR (high-entropy)** | N/A | **`19.82 Mbps`** (`av_sync_ms=17.09ms`, `dropped=2`) |
+| **Bitrate — 50 Mbps CBR (high-entropy)** | N/A | **`48.24 Mbps`** (`av_sync_ms=20.01ms`, `dropped=1`) |
+| **Bitrate — 100 Mbps CBR (high-entropy)** | `3.2 Mbps` (960×540 flat box) | **`92.78 Mbps`** (8s) / **`94.82 Mbps`** (30m soak) |
+| **30-min Soak Capture FPS / Drop Rate** | `59.45 FPS` / `0.61%` (`662` drop) | **`59.96 FPS`** / **`0.026%`** (`28 / 108,017` drop) |
+| **30-min Export (`21.28 GB`, `360` segs)** | `718.8 MB` in `3.16s` | **`21.28 GB` in `78.69s`**, **`export_peak_ram=241.3 MB`** (`+5.9 MB`!) |
+| **30-min RAM / Handles / VRAM** | `235.8 MB` / `543→540` / `825→727 MB` | **`235.4 MB`** / **`541→540`** / **`813→720 MB`** |
+
+> Note: On the 30-min high-motion soak, Replay A (`gen 1→2`, `21.28 GB`) remained unchanged after Replay B (`gen 2→3`, `40` segs). Replay B spanned `199.13s` wall time strictly because the harness called `std::fs::read` on the 21.28 GB Replay A file (~105s) between the 78.69s export and 15s wait — Replay B contained only post-boundary `gen 2` footage.

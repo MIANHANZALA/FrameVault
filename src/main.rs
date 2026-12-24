@@ -65,6 +65,16 @@ fn main() {
         return;
     }
 
+    if args.iter().any(|a| a == "--test-bitrate") {
+        attach_parent_console();
+        init_console_tracing();
+        if let Err(e) = run_test_bitrate() {
+            eprintln!("[FAIL] {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     if let Some(pos) = args.iter().position(|a| a == "--soak-replay") {
         attach_parent_console();
         init_console_tracing();
@@ -687,6 +697,7 @@ struct Mp4TimingStats {
     video_dur_s: f64,
     audio_dur_s: f64,
     av_sync_ms: f64,
+    measured_mbps: f64,
     avg_fps: f64,
     p50_ms: f64,
     p95_ms: f64,
@@ -766,6 +777,11 @@ fn analyze_mp4_timings(path: &std::path::Path) -> Option<Mp4TimingStats> {
     let video_dur_s = track_durs.first().copied().unwrap_or(0.0);
     let audio_dur_s = track_durs.get(1).copied().unwrap_or(video_dur_s);
     let av_sync_ms = (video_dur_s - audio_dur_s).abs() * 1000.0;
+    let measured_mbps = if video_dur_s > 0.0 {
+        data.len() as f64 * 8.0 / video_dur_s / 1_000_000.0
+    } else {
+        0.0
+    };
 
     let mut sttss = Vec::new();
     find_boxes(moov, b"stts", &mut sttss);
@@ -801,6 +817,7 @@ fn analyze_mp4_timings(path: &std::path::Path) -> Option<Mp4TimingStats> {
         video_dur_s,
         audio_dur_s,
         av_sync_ms,
+        measured_mbps,
         avg_fps,
         p50_ms,
         p95_ms,
@@ -1163,6 +1180,40 @@ impl Drop for TempDirCleanup {
     }
 }
 
+fn run_test_bitrate() -> Result<(), String> {
+    let dir = std::env::temp_dir().join(format!("framevault_test_bitrate_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let _cleanup = TempDirCleanup(dir.clone());
+    for target_mbps in [20, 50, 100] {
+        let mut cfg = validation_settings(&dir);
+        cfg.recording.bitrate_mbps = target_mbps;
+        cfg.recording.codec = settings::VideoCodec::Hevc;
+        cfg.recording.format = settings::ContainerFormat::Mp4;
+        let controls = audio::SharedAudioControls::from_settings(&cfg.audio);
+        let session = recording::RecordingSession::start(&cfg, controls)
+            .map_err(|e| format!("{target_mbps} Mbps start: {e}"))?;
+        std::thread::sleep(Duration::from_secs(8));
+        let result = session
+            .stop()
+            .map_err(|e| format!("{target_mbps} Mbps stop: {e}"))?;
+        let stats = analyze_mp4_timings(&result.path)
+            .ok_or_else(|| format!("could not inspect {} Mbps output", target_mbps))?;
+        let bytes = std::fs::metadata(&result.path)
+            .map_err(|e| e.to_string())?
+            .len();
+        println!(
+            "target_mbps={target_mbps} bytes={bytes} video_dur_s={:.3} audio_dur_s={:.3} av_sync_ms={:.2} measured_mbps={:.2} captured={} dropped={}",
+            stats.video_dur_s,
+            stats.audio_dur_s,
+            stats.av_sync_ms,
+            stats.measured_mbps,
+            result.captured_frames,
+            result.dropped_frames
+        );
+    }
+    Ok(())
+}
+
 fn run_soak_replay(minutes: u64, bitrate: u32) -> Result<(), String> {
     if minutes == 0 || bitrate == 0 {
         return Err("minutes and bitrate must be positive".into());
@@ -1268,8 +1319,8 @@ fn run_soak_replay(minutes: u64, bitrate: u32) -> Result<(), String> {
         a_timing
             .as_ref()
             .map(|t| format!(
-                "dur={:.2}s avg_fps={:.2} av_delta={:.1}ms",
-                t.video_dur_s, t.avg_fps, t.av_sync_ms
+                "video_dur_s={:.2} audio_dur_s={:.2} av_sync_ms={:.1} measured_mbps={:.2} avg_fps={:.2}",
+                t.video_dur_s, t.audio_dur_s, t.av_sync_ms, t.measured_mbps, t.avg_fps
             ))
             .unwrap_or_else(|| "N/A".into())
     );
@@ -1300,7 +1351,7 @@ fn run_soak_replay(minutes: u64, bitrate: u32) -> Result<(), String> {
             timing.video_dur_s
         ));
     }
-    println!("Replay B: duration={:.2}s av_delta={:.1}ms verified={}x{} video_samples={} audio_samples={}",timing.video_dur_s,timing.av_sync_ms,vb.width,vb.height,vb.samples_read,vb.audio_samples_read);
+    println!("Replay B: video_dur_s={:.2} audio_dur_s={:.2} av_sync_ms={:.1} measured_mbps={:.2} verified={}x{} video_samples={} audio_samples={}",timing.video_dur_s,timing.audio_dur_s,timing.av_sync_ms,timing.measured_mbps,vb.width,vb.height,vb.samples_read,vb.audio_samples_read);
     engine.stop();
     println!("=== SOAK REPLAY COMPLETE ===");
     Ok(())
@@ -1394,9 +1445,11 @@ fn run_verify_recovery() -> bool {
                     let t = analyze_mp4_timings(&res.path);
                     let detail = match (&v, &t) {
                         (Ok(vr), Some(tr)) => format!(
-                            "dur={:.2}s av_delta={:.1}ms video={} audio={} {}x{} captured={} dropped={}",
+                            "video_dur_s={:.2} audio_dur_s={:.2} av_sync_ms={:.1} measured_mbps={:.2} video={} audio={} {}x{} captured={} dropped={}",
                             tr.video_dur_s,
+                            tr.audio_dur_s,
                             tr.av_sync_ms,
+                            tr.measured_mbps,
                             vr.samples_read,
                             vr.audio_samples_read,
                             vr.width,

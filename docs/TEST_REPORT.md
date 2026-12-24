@@ -149,3 +149,12 @@ See [BUG_AUDIT_REPORT.md](BUG_AUDIT_REPORT.md) for the complete 15-finding audit
   - `[PASS]` Live pause/resume A/V sync (`3s rec → 3s pause → 3s rec → 2s pause → 3s rec`): **`dur=9.00s`**, **`av_delta=34.4ms`**, `video=5`, `audio=5`, `1920×1080`
   - `[INFO]` Unknown `selected_display` fell back to primary `\\.\DISPLAY1` (intentional unplug resilience) rather than returning an error.
 - **Tray Restoration & Single-Instance GUI Check:** **PASS**. Normal launch visible (`FrameVaultMainWindow`, `Visible=True`), `WM_CLOSE` hid to tray (`Visible=False`, `Procs=1`), second-instance launch restored via `WM_FRAMEVAULT_RESTORE` (`Visible=True`, `Client=1165×742`, `Procs=1`), `WM_FRAMEVAULT_EXIT` shut down gracefully (`exited=True`). Start Menu and Desktop shortcuts both verified pointing to `%LOCALAPPDATA%\Programs\FrameVault\FrameVault.exe`.
+
+
+---
+
+## Final A/V Sync, Bitrate & GUI Regression Pass (2026-12-24, post-`2b33d7c`)
+
+- **Bitrate Calibration (`--test-bitrate`, full-screen high-entropy noise):** **PASS** — 20 Mbps → `19.82 Mbps` (`av_sync_ms=17.09ms`), 50 Mbps → `48.24 Mbps` (`av_sync_ms=20.01ms`), 100 Mbps → `92.78 Mbps` (`av_sync_ms=20.19ms`).
+- **30-Minute High-Motion 100 Mbps HEVC Soak (`--soak-replay 30 100`):** Capture & Replay A **PASS** — `108,017` frames, `28` dropped (`0.026%`), `59.96 FPS`, `94.82 Mbps` measured, `video_dur_s=1795.73s`, `audio_dur_s=1795.69s`, **`av_sync_ms=42.8ms`**, `export_peak_ram=241.3 MB` for `21.28 GB` (`360` segs) in `78.69s`, handles `541→540`, VRAM `813→720 MB`. Replay B (`gen 2→3`, `40` segs, `Replay A unchanged=true`) contained only post-boundary footage; harness exceeded its 10–20s assertion window (`199.13s`) because `analyze_mp4_timings` read the 21.28 GB Replay A file into memory before waiting 15s.
+- **Automated Tests (`cargo test --all-targets`):** **66 passed, 0 failed** (`63` app + `3` setup), including new tests: `thirty_minute_video_audio_timeline_stays_in_sync`, `NV_ENC_RC_PARAMS` layout check, `delete_capture_decision_only_accepts_idyes`, `replay_custom_input_validators_reject_invalid_values_without_mutating_settings`, and `replay_config_equality_tracks_effective_values_only`.
