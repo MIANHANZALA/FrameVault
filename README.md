@@ -62,25 +62,27 @@
 
 ## Download & Installation
 
-Download the latest release from **[GitHub Releases (`v1.0.0`)](https://github.com/MIANHANZALA/FrameVault/releases/latest)**:
+Download the latest release from **[GitHub Releases (`v1.0.1`)](https://github.com/MIANHANZALA/FrameVault/releases/latest)** ([Changelog](CHANGELOG.md) · [Bug Audit Report](docs/BUG_AUDIT_REPORT.md)):
 
 | Package | Description |
 |---|---|
-| **`FrameVault-Setup-1.0.0.exe`** *(Recommended)* | Standalone Windows x64 installer. Installs to `%LOCALAPPDATA%\Programs\FrameVault`, creates Start Menu & Desktop shortcuts, registers Add/Remove Programs uninstall, and **preserves** user settings and recordings on uninstall. |
-| **`FrameVault-Portable-1.0.0.zip`** | Portable archive — extract anywhere and run `FrameVault.exe`. |
+| **`FrameVault-Setup-1.0.1.exe`** *(Recommended)* | Standalone Windows x64 installer. Installs to `%LOCALAPPDATA%\Programs\FrameVault`, creates Start Menu & Desktop shortcuts, registers Add/Remove Programs uninstall, and **preserves** user settings and recordings on uninstall. |
+| **`FrameVault-Portable-1.0.1.zip`** | Portable archive — extract anywhere and run `FrameVault.exe`. |
+| **`FrameVault.exe`** | Direct standalone Windows x64 executable (no installer required). |
 | **`SHA256SUMS.txt`** | SHA-256 checksums for verifying download integrity. |
 
 ### Verify Download Integrity
 ```powershell
-Get-FileHash -Algorithm SHA256 .\FrameVault-Setup-1.0.0.exe
-Get-FileHash -Algorithm SHA256 .\FrameVault-Portable-1.0.0.zip
+Get-FileHash -Algorithm SHA256 .\FrameVault-Setup-1.0.1.exe
+Get-FileHash -Algorithm SHA256 .\FrameVault-Portable-1.0.1.zip
+Get-FileHash -Algorithm SHA256 .\FrameVault.exe
 ```
 Compare the output against `SHA256SUMS.txt` from the release.
 
 ### Silent Install / Uninstall
 ```powershell
-.\FrameVault-Setup-1.0.0.exe /S   # Silent install
-.\FrameVault-Setup-1.0.0.exe /U   # Uninstall (preserves %APPDATA%\FrameVault & recordings)
+.\FrameVault-Setup-1.0.1.exe /S   # Silent install
+.\FrameVault-Setup-1.0.1.exe /U   # Uninstall (preserves %APPDATA%\FrameVault & recordings)
 ```
 
 ---
